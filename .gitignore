@@ -13,10 +13,10 @@ env.sh
 .env
 
 # Large artifacts, datasets, weights, outputs (NEVER commit to Git)
-outputs/
-weights/
-data/
-logs/
+/outputs/
+/weights/
+/data/
+/logs/
 *.pth
 *.pt
 *.ckpt
