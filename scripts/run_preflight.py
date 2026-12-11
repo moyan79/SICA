@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Pre-training preflight check: offline weight check, forward/backward, grad audit & peak VRAM."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from contextlib import nullcontext
+from pathlib import Path
+
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from sica.models.sica_model import CLIP_LORA_PURE
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Run SICA preflight verification before launching full training.")
+    p.add_argument("--model-name", default="ViT-L/14")
+    p.add_argument("--lora-r", type=int, default=8)
+    p.add_argument("--lora-alpha", type=float, default=16.0)
+    p.add_argument("--tune-mode", default="lora", choices=["lora", "fft", "lp"])
+    p.add_argument("--batch-size", type=int, default=24)
+    p.add_argument("--image-size", type=int, default=224)
+    p.add_argument("--clip-weight-path", default=os.environ.get("CLIP_WEIGHT_PATH", ""))
+    p.add_argument("--clip-cache-dir", default=os.environ.get("CLIP_CACHE_DIR", ""))
+    p.add_argument("--no-pretrained", action="store_true", default=False)
+    p.add_argument("--no-amp", action="store_true", default=False)
+    p.add_argument("--out-json", default="")
+    args = p.parse_args()
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    t0 = time.time()
+
+    model = CLIP_LORA_PURE(
+        name=args.model_name,
+        num_classes=1,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        lora_qkv="qkv",
+        lora_apply_out_proj=True,
+        tune_mode=args.tune_mode,
+        clip_weight_path=args.clip_weight_path or None,
+        clip_cache_dir=args.clip_cache_dir or None,
+        pretrained=not args.no_pretrained,
+        image_size=args.image_size,
+    ).to(device)
+
+    param_summary = model.parameter_summary()
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    x = torch.randn(args.batch_size, 3, args.image_size, args.image_size, device=device)
+    y = torch.randint(0, 2, (args.batch_size,), device=device).float()
+
+    use_amp = (not args.no_amp) and device.type == "cuda"
+    amp_ctx = torch.amp.autocast(device_type="cuda", enabled=True) if use_amp else nullcontext()
+
+    model.train()
+    with amp_ctx:
+        out = model(image=x, label=y, return_features=True)
+        loss = out["backward_loss"]
+
+    loss.backward()
+
+    # Audit gradient flow: every trainable param should receive a finite grad; no frozen param may have grad
+    grad_trainable_ok = 0
+    grad_trainable_missing = []
+    grad_frozen_leak = []
+    for name, param in model.named_parameters():
+        if param.requires_grad:
+            if param.grad is None or not torch.isfinite(param.grad).all():
+                grad_trainable_missing.append(name)
+            else:
+                grad_trainable_ok += 1
+        else:
+            if param.grad is not None:
+                grad_frozen_leak.append(name)
+
+    peak_vram_mib = (
+        round(torch.cuda.max_memory_allocated(device) / (1024 ** 2), 1)
+        if device.type == "cuda"
+        else 0.0
+    )
+
+    report = {
+        "device": str(device),
+        "model_name": args.model_name,
+        "tune_mode": args.tune_mode,
+        "lora_r": args.lora_r,
+        "lora_alpha": args.lora_alpha,
+        "batch_size": args.batch_size,
+        "feature_shape": list(out["features"].shape),
+        "loss": float(loss.detach().float().item()),
+        "param_summary": param_summary,
+        "grad_trainable_ok": grad_trainable_ok,
+        "grad_trainable_missing": grad_trainable_missing[:10],
+        "grad_frozen_leak": grad_frozen_leak[:10],
+        "peak_vram_mib": peak_vram_mib,
+        "elapsed_s": round(time.time() - t0, 2),
+        "passed": (len(grad_trainable_missing) == 0 and len(grad_frozen_leak) == 0 and torch.isfinite(loss).item()),
+    }
+
+    if args.out_json:
+        Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+
+    print(json.dumps(report, indent=2))
+    if not report["passed"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,73 @@
+# SICA Reproduction (`arXiv:2602.06676`)
+
+Faithful, self-contained PyTorch reproduction of:
+
+> **Can We Build a Monolithic Model for Fake Image Detection? SICA: Semantic-Induced Constrained Adaptation for Unified-Yet-Discriminative Artifact Feature Space Reconstruction**  
+> Bo Du, Xiaochen Ma, Xuekang Zhu, Zhe Yang, Chaoqun Niu, Chenfan Qu, Mingqi Fang, Zhenming Wang, Jingjing Liu, Jian Liu, Ji-Zhe Zhou (ICML 2026)
+
+## Implemented Paper Experiments
+
+| Paper Section | Experiment | Entry Point / Config |
+|---|---|---|
+| **Sec. 4.2 & 5.1 / App. E.1** | SICA Unified Training (`CLIP ViT-L/14` frozen + Attention LoRA `r=8, α=16`, AdamW, Cosine `1e-4→1e-5`, 10 epochs, global batch 96, BCE loss) | `scripts/train.py`, `configs/sica_vit_l14_4gpu.yaml`, `configs/sica_vit_l14_1gpu.yaml` |
+| **Sec. 5.2 (Tables 2, 6–8)** | Full ID & 4-Domain OOD Evaluation (both **Paper Macro-over-Types** & **Direct Split Micro/Macro** protocols for ACC / AUC / AP / F1) | `scripts/evaluate.py`, `scripts/aggregate_metrics.py`, `scripts/run_eval_all.sh` |
+| **Sec. 4.3 (Eq. 2–8, Fig. 5)** | SVD Spectral Analysis of $\Delta W$ vs $W_0$ (Outside Energy Ratio $r_k^L, r_k^R$ & Cosine Similarity $\text{sim}_k^L, \text{sim}_k^R$ for SICA vs FFT) | `scripts/spectral_analysis.py` |
+| **Sec. 5.3 (Table 3, Fig. 7)** | Feature Space Reconstruction Analysis: Single-Domain (SD), Leave-One-Domain-Out (LODO), and Unified comparison | `configs/sica_sd_template.yaml`, `configs/sica_lodo_template.yaml`, `scripts/run_sd_lodo.sh` |
+| **Sec. 5.4 (Fig. 8, Table 4)** | LoRA Rank Ablation (`r ∈ {2..512}`) & Backbone Ablation (`CLIP ViT-L/14`, `CLIP RN50`, `DINOv2`, `SigLIP`, `ResNet-50`) | `scripts/run_ablation_rank.sh`, `--model-name` / `--lora-r` |
+| **Sec. 5.6 (Fig. 10)** | Post-Processing Robustness (2,500 real + 2,500 fake; Gaussian Blur, Gaussian Noise, JPEG Compression, Resize) | `scripts/eval_robustness.py` |
+| **Audit & Preflight** | Offline weight check, gradient flow audit, peak VRAM check & checkpoint SHA-256 verification | `scripts/run_preflight.py`, `scripts/verify_checkpoint.py` |
+
+## Architecture Fidelity
+
+- Self-contained OpenAI CLIP backbone (`sica/models/clip_backbone.py`) loading local `.pt` weights **strictly offline** (zero dependency on external `clip` package).
+- Exact `CLIP_LORA_PURE` parameter naming via `torch.nn.utils.parametrize` (`in_proj_weight` + `out_proj.weight` across all 24 visual attention blocks), 100% state-dict compatible with ForensicHub and the official `SICA_OpenMMSec` checkpoints:
+  - `ViT-L/14` (`r=8, α=16`): **428,796,930** total / **1,180,417** trainable / **427,616,513** frozen parameters (48 LoRA modules + linear head `fc`).
+- Strict evaluation data-integrity policy: unreadable/corrupted images are **never** substituted during evaluation and are logged deterministically to `*.skipped.json`.
+
+## Quick Start
+
+1. **Configure local environment variables** (never commit `env.sh`):
+   ```bash
+   cp env.sh.example env.sh
+   # Edit OPENMMSEC_ROOT, PATH_PREFIX_FROM/TO, and CLIP_CACHE_DIR
+   source env.sh
+   ```
+
+2. **Run preflight check** (verify offline weights, gradient flow, and VRAM):
+   ```bash
+   python scripts/run_preflight.py --batch-size 24
+   ```
+
+3. **Train SICA** (global batch = 96):
+   ```bash
+   # 4-GPU DDP (4 x 24 x accum 1 = 96)
+   bash scripts/run_train_4gpu.sh configs/sica_vit_l14_4gpu.yaml
+
+   # Single-GPU equivalent (1 x 24 x accum 4 = 96)
+   bash scripts/run_train_1gpu.sh configs/sica_vit_l14_1gpu.yaml
+   ```
+
+4. **Evaluate on ID + 4 OOD Domains**:
+   ```bash
+   bash scripts/run_eval_all.sh outputs/sica_vit_l14_r8_4gpu/checkpoint-last.pth outputs/eval_sica_r8
+   ```
+
+5. **Run SVD Spectral Analysis (Sec. 4.3)** & **Robustness Suite (Sec. 5.6)**:
+   ```bash
+   python scripts/spectral_analysis.py \
+     --sica-ckpt outputs/sica_vit_l14_r8_4gpu/checkpoint-last.pth \
+     --out-dir outputs/spectral_sica
+
+   python scripts/eval_robustness.py \
+     --checkpoint outputs/sica_vit_l14_r8_4gpu/checkpoint-last.pth \
+     --manifest "$MANIFEST_DIR/total_ood_test.json" \
+     --output-dir outputs/robustness_sica
+   ```
+
+## Local Unit Tests
+
+Run the full offline test suite (no dataset or pretrained weights required):
+
+```bash
+python -m unittest discover -s tests -v
+```

@@ -1,0 +1,364 @@
+"""Comprehensive offline unit & integration tests for SICA reproduction."""
+
+from __future__ import annotations
+
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image
+
+from sica.analysis.robustness import apply_perturbation, sample_balanced_subset
+from sica.analysis.sd_lodo import build_sd_lodo_summary, format_sd_lodo_markdown
+from sica.analysis.spectral import (
+    analyze_checkpoint_spectrum,
+    compute_layer_spectral_metrics,
+    extract_attention_deltas_from_sica_state,
+)
+from sica.data.manifest import filter_samples_by_domain_mode, load_manifest
+from sica.engine.evaluator import aggregate_predictions, dump_predictions
+from sica.engine.lr_scheduler import compute_cosine_lr
+from sica.engine.trainer import TrainConfig, run_training
+from sica.models.clip_backbone import build_clip_model, load_clip_backbone
+from sica.models.sica_model import CLIP_LORA_PURE
+from scripts.verify_checkpoint import verify_checkpoint
+
+
+class TestSICAModelAndLoRA(unittest.TestCase):
+    def test_vit_l14_exact_parameter_counts(self):
+        """Verify exact parameter count parity with official SICA CLIP_LORA_PURE (ViT-L/14, r=8)."""
+        model = CLIP_LORA_PURE(
+            name="ViT-L/14",
+            num_classes=1,
+            lora_r=8,
+            lora_alpha=16.0,
+            lora_qkv="qkv",
+            lora_apply_out_proj=True,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        stats = model.parameter_summary()
+        self.assertEqual(stats["num_lora_modules"], 48)
+        self.assertEqual(stats["trainable"], 1_180_417)
+        self.assertEqual(stats["total"], 428_796_930)
+        self.assertEqual(stats["frozen"], 427_616_513)
+
+    def test_lora_freeze_and_update_dynamics(self):
+        """Verify W_0 stays frozen while LoRA A/B & fc update, and lora_disabled() restores W_0."""
+        torch.manual_seed(0)
+        model = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_qkv="qkv",
+            lora_apply_out_proj=True,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        # Snapshot frozen W0
+        blk0 = model.model.visual.transformer.resblocks[0]
+        w0_before = blk0.attn.parametrizations.in_proj_weight.original.detach().clone()
+
+        x = torch.randn(4, 3, 224, 224)
+        y = torch.tensor([0.0, 1.0, 0.0, 1.0])
+
+        # Initially B=0 so LoRA enabled == LoRA disabled
+        model.eval()
+        with torch.no_grad():
+            p_en = model(x)["logit"]
+            with model.lora_disabled():
+                p_dis = model(x)["logit"]
+        self.assertTrue(torch.allclose(p_en, p_dis, atol=1e-6))
+
+        # Two optimizer steps (step 1 moves B, step 2 moves both A and B)
+        model.train()
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
+        for _ in range(2):
+            opt.zero_grad()
+            loss = model(x, y)["backward_loss"]
+            loss.backward()
+            opt.step()
+
+        w0_after = blk0.attn.parametrizations.in_proj_weight.original.detach()
+        self.assertTrue(torch.equal(w0_before, w0_after))
+
+        # Now LoRA enabled differs from LoRA disabled
+        model.eval()
+        with torch.no_grad():
+            p_en2 = model(x)["logit"]
+            with model.lora_disabled():
+                p_dis2 = model(x)["logit"]
+        self.assertFalse(torch.allclose(p_en2, p_dis2, atol=1e-6))
+
+    def test_qkv_row_mask_and_tune_modes(self):
+        model = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_qkv="v",
+            lora_apply_out_proj=False,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        lp = model._lora_params[0]
+        with torch.no_grad():
+            lp.B.fill_(1.0)
+            lp.A.fill_(1.0)
+        dW = lp.delta_weight()
+        d = dW.shape[0] // 3
+        self.assertEqual(float(dW[: 2 * d].abs().max().item()), 0.0)
+        self.assertGreater(float(dW[2 * d :].abs().min().item()), 0.0)
+
+        # FFT unfreezes visual encoder ONLY (text encoder remains frozen for DDP safety)
+        model.set_tune_mode("fft")
+        text_trainable = [n for n, p in model.model.transformer.named_parameters() if p.requires_grad]
+        visual_trainable = [n for n, p in model.model.visual.named_parameters() if p.requires_grad]
+        self.assertEqual(len(text_trainable), 0)
+        self.assertGreater(len(visual_trainable), 0)
+
+        # LP freezes backbone + LoRA, trains only fc
+        model.set_tune_mode("lp")
+        trainable_names = [n for n, p in model.named_parameters() if p.requires_grad]
+        self.assertEqual(set(trainable_names), {"fc.weight", "fc.bias"})
+
+    def test_clip_state_dict_roundtrip(self):
+        clip_m = load_clip_backbone(name="ViT-Tiny-Test", pretrained=False)
+        rebuilt = build_clip_model(clip_m.state_dict())
+        x = torch.randn(2, 3, 224, 224)
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(clip_m.encode_image(x), rebuilt.encode_image(x), atol=1e-6))
+
+
+class TestSpectralAndMetrics(unittest.TestCase):
+    def test_svd_equations_2_to_8_identities(self):
+        """Verify Eq. (7) and Eq. (8): r_k + sim_k^2 == 1, plus exact orthogonal/principal cases."""
+        torch.manual_seed(42)
+        W0 = torch.randn(48, 32, dtype=torch.float64)
+        U, _S, Vh = torch.linalg.svd(W0, full_matrices=False)
+        V = Vh.T
+
+        # 1. General random update satisfies Pythagorean identity r_k + sim_k^2 = 1
+        dW_rand = torch.randn(48, 32, dtype=torch.float64)
+        res = compute_layer_spectral_metrics(W0, dW_rand, k_values=[4, 8, 16, 32])
+        for k, m in res.items():
+            self.assertAlmostEqual(m["r_L"] + m["sim_L"] ** 2, 1.0, places=9)
+            self.assertAlmostEqual(m["r_R"] + m["sim_R"] ** 2, 1.0, places=9)
+        self.assertAlmostEqual(res[32]["r_R"], 0.0, places=9)
+        self.assertAlmostEqual(res[32]["sim_R"], 1.0, places=9)
+
+        # 2. Purely orthogonal update outside top-8 subspace (Effort-like) -> r_8 == 1, sim_8 == 0
+        k = 8
+        dW_orth = U[:, k:] @ torch.randn(32 - k, 32 - k, dtype=torch.float64) @ V[:, k:].T
+        res_orth = compute_layer_spectral_metrics(W0, dW_orth, k_values=[k])
+        self.assertAlmostEqual(res_orth[k]["r_L"], 1.0, places=9)
+        self.assertAlmostEqual(res_orth[k]["r_R"], 1.0, places=9)
+        self.assertAlmostEqual(res_orth[k]["sim_L"], 0.0, places=9)
+        self.assertAlmostEqual(res_orth[k]["sim_R"], 0.0, places=9)
+
+        # 3. Purely principal update inside top-8 subspace -> r_8 == 0, sim_8 == 1
+        dW_prin = U[:, :k] @ torch.randn(k, k, dtype=torch.float64) @ V[:, :k].T
+        res_prin = compute_layer_spectral_metrics(W0, dW_prin, k_values=[k])
+        self.assertAlmostEqual(res_prin[k]["r_L"], 0.0, places=9)
+        self.assertAlmostEqual(res_prin[k]["r_R"], 0.0, places=9)
+        self.assertAlmostEqual(res_prin[k]["sim_L"], 1.0, places=9)
+        self.assertAlmostEqual(res_prin[k]["sim_R"], 1.0, places=9)
+
+    def test_cosine_lr_schedule(self):
+        self.assertAlmostEqual(compute_cosine_lr(0.0, lr=1e-4, min_lr=1e-5, epochs=10), 1e-4, places=10)
+        self.assertAlmostEqual(compute_cosine_lr(5.0, lr=1e-4, min_lr=1e-5, epochs=10), 5.5e-5, places=10)
+        self.assertAlmostEqual(compute_cosine_lr(10.0, lr=1e-4, min_lr=1e-5, epochs=10), 1e-5, places=10)
+
+    def test_paper_table2_aggregation(self):
+        rows = [
+            # Deepfake: 2 reals (correct), 1 EFS fake (correct), 1 FE fake (wrong)
+            {"path": "a", "label": 0, "probability": 0.1, "domain": "deepfake", "mani_type": ""},
+            {"path": "b", "label": 0, "probability": 0.2, "domain": "deepfake", "mani_type": ""},
+            {"path": "c", "label": 1, "probability": 0.9, "domain": "deepfake", "mani_type": "EntireFaceSynthesis"},
+            {"path": "d", "label": 1, "probability": 0.1, "domain": "deepfake", "mani_type": "FaceEditing"},
+            # AIGC: 1 real (correct), 1 Gan fake (correct)
+            {"path": "e", "label": 0, "probability": 0.1, "domain": "AIGC", "mani_type": ""},
+            {"path": "f", "label": 1, "probability": 0.9, "domain": "AIGC", "mani_type": "Gan"},
+        ]
+        res = aggregate_predictions(rows, threshold=0.5, split_name="unit")
+        # Deepfake EFS pair = [2 real, 1 fake] -> 3/3 = 1.0; FE pair = [2 real, 1 fake] -> 2/3
+        df_avg_acc = (1.0 + 2.0 / 3.0) / 2.0
+        aigc_avg_acc = 1.0
+        self.assertAlmostEqual(res["paper_protocol"]["per_domain"]["Deepfake"]["domain_avg"]["ACC"], df_avg_acc, places=6)
+        self.assertAlmostEqual(res["paper_protocol"]["per_domain"]["AIGC"]["domain_avg"]["ACC"], aigc_avg_acc, places=6)
+        self.assertAlmostEqual(
+            res["paper_protocol"]["overall_macro_domain"]["ACC"],
+            (df_avg_acc + aigc_avg_acc) / 2.0,
+            places=6,
+        )
+
+    def test_sd_lodo_summary_and_robustness_perturbations(self):
+        sd = {
+            "Deepfake": {"Deepfake": 0.92, "AIGC": 0.65, "IMDL": 0.56, "Doc": 0.45},
+            "AIGC": {"Deepfake": 0.55, "AIGC": 0.96, "IMDL": 0.42, "Doc": 0.64},
+            "IMDL": {"Deepfake": 0.81, "AIGC": 0.59, "IMDL": 0.88, "Doc": 0.70},
+            "Doc": {"Deepfake": 0.48, "AIGC": 0.50, "IMDL": 0.55, "Doc": 0.89},
+        }
+        uni = {"Deepfake": 0.92, "AIGC": 0.95, "IMDL": 0.88, "Doc": 0.86}
+        summary = build_sd_lodo_summary(sd, uni)
+        self.assertAlmostEqual(summary["diagonal_diff_unified_minus_sd"]["AIGC"], -0.01, places=6)
+        md = format_sd_lodo_markdown(summary)
+        self.assertIn("Unified", md)
+
+        img = Image.fromarray(np.full((64, 64, 3), 128, dtype=np.uint8))
+        for pert, sev in [("gaussian_blur", 1.5), ("gaussian_noise", 10.0), ("jpeg_compression", 50), ("resize", 0.5)]:
+            out_img = apply_perturbation(img, pert, sev, noise_seed=123)
+            self.assertEqual(out_img.size, (64, 64))
+            self.assertEqual(out_img.mode, "RGB")
+
+
+class TestEndToEndSyntheticPipeline(unittest.TestCase):
+    def test_train_verify_eval_spectral_end_to_end(self):
+        """Full synthetic pipeline: manifest -> SD/LODO filter -> train -> verify ckpt -> strict eval -> SVD."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            img_dir = tmp_dir / "imgs"
+            img_dir.mkdir()
+
+            entries = []
+            domains = [
+                ("deepfake", "FaceSwap"),
+                ("AIGC", "Gan"),
+                ("IMDL", "Generative"),
+                ("Doc", "non-AIGC"),
+            ]
+            idx = 0
+            for dom, mt in domains:
+                for lbl in (0, 1):
+                    for rep in range(2):
+                        p = img_dir / f"img_{idx}.png"
+                        arr = np.full((32, 32, 3), 50 if lbl == 0 else 200, dtype=np.uint8)
+                        Image.fromarray(arr).save(p)
+                        entries.append(
+                            {
+                                "domain": dom,
+                                "image": p.name,
+                                "label": lbl,
+                                "mani_type": None if lbl == 0 else mt,
+                                "sub_mani_type": None if lbl == 0 else f"sub_{mt}",
+                                "ori_dataset": "synthetic",
+                                "path": f"/fake_prefix/{p.name}",
+                            }
+                        )
+                        idx += 1
+
+            # Also add 1 corrupted/missing image to val to verify strict non-substitution!
+            val_entries = list(entries) + [
+                {
+                    "domain": "AIGC",
+                    "image": "missing_corrupt.jpg",
+                    "label": 1,
+                    "mani_type": "Gan",
+                    "sub_mani_type": "sub_Gan",
+                    "ori_dataset": "synthetic",
+                    "path": "/fake_prefix/missing_corrupt.jpg",
+                }
+            ]
+
+            train_json = tmp_dir / "train.json"
+            val_json = tmp_dir / "val.json"
+            train_json.write_text(json.dumps(entries), encoding="utf-8")
+            val_json.write_text(json.dumps(val_entries), encoding="utf-8")
+
+            # Test manifest loading + prefix remapping + SD/LODO filtering
+            loaded = load_manifest(
+                train_json,
+                path_prefix_from="/fake_prefix/",
+                path_prefix_to=str(img_dir) + "/",
+            )
+            self.assertEqual(len(loaded), 16)
+            self.assertEqual(len(filter_samples_by_domain_mode(loaded, "sd", "Deepfake")), 4)
+            self.assertEqual(len(filter_samples_by_domain_mode(loaded, "lodo", "Deepfake")), 12)
+            self.assertEqual(len(sample_balanced_subset(loaded, n_real=3, n_fake=3, seed=42)), 6)
+
+            # Run 2-epoch synthetic training
+            out_dir = tmp_dir / "run_out"
+            cfg = TrainConfig(
+                model_name="ViT-Tiny-Test",
+                lora_r=4,
+                lora_alpha=8.0,
+                tune_mode="lora",
+                pretrained=False,
+                train_manifest=str(train_json),
+                val_manifest=str(val_json),
+                path_prefix_from="/fake_prefix/",
+                path_prefix_to=str(img_dir) + "/",
+                epochs=2,
+                batch_size=4,
+                val_batch_size=4,
+                accum_iter=2,
+                lr=1e-3,
+                min_lr=1e-4,
+                num_workers=0,
+                use_amp=False,
+                output_dir=str(out_dir),
+                log_interval=0,
+                save_epoch0=True,
+            )
+            summary = run_training(cfg)
+            self.assertEqual(summary["status"], "completed")
+            self.assertEqual(summary["epochs_completed"], 2)
+
+            ckpt_path = out_dir / "checkpoint-last.pth"
+            self.assertTrue(ckpt_path.is_file())
+            self.assertTrue((out_dir / "epoch_metrics.csv").is_file())
+            self.assertTrue((out_dir / "train.log").is_file())
+
+            # Verify checkpoint integrity
+            audit = verify_checkpoint(ckpt_path)
+            self.assertTrue(audit["passed"])
+            self.assertEqual(audit["num_lora_A"], 4)  # 2 blocks * (in_proj + out_proj)
+            self.assertEqual(audit["num_lora_B"], 4)
+
+            # Strict eval must evaluate 16 valid images and skip the 1 missing image
+            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            model = CLIP_LORA_PURE(
+                name="ViT-Tiny-Test",
+                lora_r=4,
+                lora_alpha=8.0,
+                tune_mode="lora",
+                pretrained=False,
+            )
+            model.load_state_dict(ckpt["model"], strict=True)
+            val_loaded = load_manifest(
+                val_json,
+                path_prefix_from="/fake_prefix/",
+                path_prefix_to=str(img_dir) + "/",
+            )
+            eval_csv = tmp_dir / "eval" / "val.csv"
+            metrics = dump_predictions(
+                model=model,
+                samples=val_loaded,
+                out_csv=eval_csv,
+                device=torch.device("cpu"),
+                batch_size=4,
+                num_workers=0,
+                use_amp=False,
+                split_name="val",
+                log_interval=0,
+            )
+            self.assertEqual(metrics["n_raw"], 17)
+            self.assertEqual(metrics["n_evaluated"], 16)
+            self.assertEqual(metrics["n_skipped"], 1)
+            self.assertTrue(math.isfinite(metrics["paper_protocol"]["overall_macro_domain"]["ACC"]))
+
+            # Run SVD spectral analysis directly on the trained checkpoint
+            pairs = extract_attention_deltas_from_sica_state(ckpt["model"], lora_alpha=8.0, lora_r=4)
+            self.assertEqual(len(pairs), 4)
+            spec = analyze_checkpoint_spectrum(pairs, k_values=[2, 8, 16])
+            self.assertEqual(spec["num_layers"], 4)
+            for k in (2, 8, 16):
+                self.assertGreaterEqual(spec["mean_over_layers"][k]["r_L"], 0.0)
+                self.assertLessEqual(spec["mean_over_layers"][k]["r_L"], 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

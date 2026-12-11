@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Environments & local secrets/configs
+.venv/
+venv/
+env.sh
+.env
+
+# Large artifacts, datasets, weights, outputs (NEVER commit to Git)
+outputs/
+weights/
+data/
+logs/
+*.pth
+*.pt
+*.ckpt
+*.bin
+*.safetensors
+*.tar
+*.tar.gz
+*.zip
+*.h5
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

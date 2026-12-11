@@ -1,0 +1,206 @@
+"""Section 4.3 Spectral Analysis of Low-Rank Adaptation Dynamics (Equations 2–8).
+
+Given pretrained weight W_0 ∈ R^{m×n} and learned weight update ΔW ∈ R^{m×n}:
+  1. W_0 = U Σ V^T                                      (Eq. 2)
+  2. U_k = U[:, :k],  V_k = V[:, :k]                    (Eq. 3)
+  3. Π_k^L(ΔW) = U_k U_k^T ΔW,  R_k^L = ΔW - Π_k^L     (Eq. 6)
+     Π_k^R(ΔW) = ΔW V_k V_k^T,  R_k^R = ΔW - Π_k^R     (Eq. 6)
+  4. Outside Energy Ratio:
+     r_k^L = ||R_k^L(ΔW)||_F^2 / ||ΔW||_F^2            (Eq. 7)
+     r_k^R = ||R_k^R(ΔW)||_F^2 / ||ΔW||_F^2            (Eq. 7)
+  5. Cosine Similarity:
+     sim_k^L = cos(vec(ΔW), vec(Π_k^L(ΔW)))            (Eq. 8)
+     sim_k^R = cos(vec(ΔW), vec(Π_k^R(ΔW)))            (Eq. 8)
+
+Supports extracting (W_0, ΔW) directly from:
+  - SICA checkpoint: ΔW_sica = (alpha / r) * (B @ A) [* row_mask]
+  - FFT checkpoint:  ΔW_fft = W_fft - W_0
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+
+
+def compute_layer_spectral_metrics(
+    W0: torch.Tensor,
+    dW: torch.Tensor,
+    k_values: Sequence[int],
+    eps: float = 1e-12,
+) -> Dict[int, Dict[str, float]]:
+    """Compute Equations (2)-(8) for a single attention weight matrix pair (W0, dW)."""
+    W0_f = W0.detach().to(dtype=torch.float64, device="cpu")
+    dW_f = dW.detach().to(dtype=torch.float64, device="cpu")
+    if W0_f.shape != dW_f.shape or W0_f.ndim != 2:
+        raise ValueError(f"Expected 2D matrices of identical shape, got {W0_f.shape} vs {dW_f.shape}")
+
+    U, _S, Vh = torch.linalg.svd(W0_f, full_matrices=False)
+    V = Vh.transpose(0, 1)  # [n, d]
+    max_d = int(min(W0_f.shape))
+
+    dW_norm_sq = float(torch.sum(dW_f * dW_f).item())
+    dW_norm = float(dW_norm_sq ** 0.5)
+
+    # Precompute coordinates in singular bases:
+    # ||U_k U_k^T dW||_F^2 = ||U_k^T dW||_F^2 (since U_k has orthonormal columns)
+    # ||dW V_k V_k^T||_F^2 = ||dW V_k||_F^2   (since V_k has orthonormal columns)
+    # Also <dW, P_k^L dW>_F = ||P_k^L dW||_F^2, so cos(dW, P_k^L dW) = ||P_k^L dW||_F / ||dW||_F!
+    # We compute directly via projections to verify exact numerical identity with Eq. (7) and Eq. (8).
+    Ut_dW = U.transpose(0, 1) @ dW_f  # [d, n]
+    dW_V = dW_f @ V  # [m, d]
+    row_energy_L = torch.cumsum(torch.sum(Ut_dW * Ut_dW, dim=1), dim=0)  # [d]
+    col_energy_R = torch.cumsum(torch.sum(dW_V * dW_V, dim=0), dim=0)  # [d]
+
+    results: Dict[int, Dict[str, float]] = {}
+    for k in k_values:
+        k_eff = min(max(int(k), 1), max_d)
+        if dW_norm_sq <= eps:
+            results[int(k)] = {
+                "k_eff": k_eff,
+                "r_L": 1.0,
+                "r_R": 1.0,
+                "sim_L": 0.0,
+                "sim_R": 0.0,
+            }
+            continue
+
+        proj_L_sq = float(row_energy_L[k_eff - 1].item())
+        proj_R_sq = float(col_energy_R[k_eff - 1].item())
+
+        # Clamp tiny floating-point drift to [0, dW_norm_sq]
+        proj_L_sq = min(max(proj_L_sq, 0.0), dW_norm_sq)
+        proj_R_sq = min(max(proj_R_sq, 0.0), dW_norm_sq)
+
+        r_L = (dW_norm_sq - proj_L_sq) / dW_norm_sq
+        r_R = (dW_norm_sq - proj_R_sq) / dW_norm_sq
+
+        # Exact cosine similarity: <dW, P dW> / (||dW|| ||P dW||) = ||P dW|| / ||dW||
+        # (since P is an orthogonal projection matrix: P^T = P, P^2 = P).
+        proj_L_norm = proj_L_sq ** 0.5
+        proj_R_norm = proj_R_sq ** 0.5
+        sim_L = proj_L_norm / dW_norm if proj_L_norm > eps else 0.0
+        sim_R = proj_R_norm / dW_norm if proj_R_norm > eps else 0.0
+
+        results[int(k)] = {
+            "k_eff": k_eff,
+            "r_L": float(r_L),
+            "r_R": float(r_R),
+            "sim_L": float(sim_L),
+            "sim_R": float(sim_R),
+        }
+
+    return results
+
+
+def extract_attention_deltas_from_sica_state(
+    state_dict: Dict[str, torch.Tensor],
+    lora_alpha: float = 16.0,
+    lora_r: int = 8,
+) -> List[Tuple[str, torch.Tensor, torch.Tensor]]:
+    """Extract (layer_tag, W0, dW_sica) pairs from a saved `CLIP_LORA_PURE` state_dict."""
+    scaling = float(lora_alpha) / float(lora_r)
+    pairs: List[Tuple[str, torch.Tensor, torch.Tensor]] = []
+
+    for key, orig_w in state_dict.items():
+        if not key.endswith(".original"):
+            continue
+        if ".parametrizations." not in key:
+            continue
+        prefix = key[: -len(".original")]
+        key_A = f"{prefix}.0.A"
+        key_B = f"{prefix}.0.B"
+        if key_A not in state_dict or key_B not in state_dict:
+            continue
+
+        A = state_dict[key_A].detach().float()
+        B = state_dict[key_B].detach().float()
+        r_actual = int(A.shape[0])
+        scale = float(lora_alpha) / float(r_actual) if r_actual > 0 else scaling
+        dW = (B @ A) * scale
+        mask_key = f"{prefix}.0.row_mask"
+        if mask_key in state_dict and state_dict[mask_key] is not None:
+            dW = dW * state_dict[mask_key].detach().float()
+
+        pairs.append((prefix, orig_w.detach().float(), dW))
+
+    return sorted(pairs, key=lambda item: item[0])
+
+
+def extract_attention_deltas_from_fft_states(
+    base_state_dict: Dict[str, torch.Tensor],
+    fft_state_dict: Dict[str, torch.Tensor],
+) -> List[Tuple[str, torch.Tensor, torch.Tensor]]:
+    """Extract (layer_tag, W0, dW_fft = W_fft - W0) for all visual attention linear weights."""
+    pairs: List[Tuple[str, torch.Tensor, torch.Tensor]] = []
+
+    def _lookup(sd: Dict[str, torch.Tensor], k: str) -> Optional[torch.Tensor]:
+        if k in sd:
+            return sd[k]
+        # Handle parametrized original naming or 'model.' prefix mismatch
+        if k.startswith("model.") and k[len("model.") :] in sd:
+            return sd[k[len("model.") :]]
+        if ("model." + k) in sd:
+            return sd["model." + k]
+        return None
+
+    for k, w_fft in fft_state_dict.items():
+        if not ("visual.transformer.resblocks." in k or "blocks." in k):
+            continue
+        is_attn_weight = (
+            k.endswith(".attn.in_proj_weight")
+            or k.endswith(".attn.in_proj_weight.original")
+            or k.endswith(".attn.out_proj.weight")
+            or k.endswith(".attn.out_proj.weight.original")
+            or k.endswith(".attn.qkv.weight")
+            or k.endswith(".attn.proj.weight")
+        )
+        if not is_attn_weight:
+            continue
+        base_key = k.replace(".parametrizations.in_proj_weight.original", ".in_proj_weight")
+        base_key = base_key.replace(".parametrizations.weight.original", ".weight")
+        w0 = _lookup(base_state_dict, base_key)
+        if w0 is None:
+            continue
+        if w0.shape != w_fft.shape or w0.ndim != 2:
+            continue
+        dW = w_fft.detach().float() - w0.detach().float()
+        pairs.append((base_key, w0.detach().float(), dW))
+
+    return sorted(pairs, key=lambda item: item[0])
+
+
+def analyze_checkpoint_spectrum(
+    layer_pairs: Iterable[Tuple[str, torch.Tensor, torch.Tensor]],
+    k_values: Sequence[int] = (1, 4, 8, 16, 32, 64, 128, 256, 512, 768),
+) -> Dict[str, object]:
+    """Compute per-layer and mean outside energy ratio & cosine similarity across attention matrices."""
+    per_layer: Dict[str, Dict[int, Dict[str, float]]] = {}
+    agg: Dict[int, Dict[str, List[float]]] = {
+        int(k): defaultdict(list) for k in k_values
+    }
+
+    for tag, W0, dW in layer_pairs:
+        res = compute_layer_spectral_metrics(W0, dW, k_values=k_values)
+        per_layer[tag] = res
+        for k, vals in res.items():
+            for metric_name in ("r_L", "r_R", "sim_L", "sim_R"):
+                agg[int(k)][metric_name].append(vals[metric_name])
+
+    mean_over_layers: Dict[int, Dict[str, float]] = {}
+    for k in k_values:
+        ki = int(k)
+        mean_over_layers[ki] = {
+            m: float(np.mean(agg[ki][m])) if agg[ki][m] else 0.0
+            for m in ("r_L", "r_R", "sim_L", "sim_R")
+        }
+
+    return {
+        "num_layers": len(per_layer),
+        "k_values": [int(k) for k in k_values],
+        "mean_over_layers": mean_over_layers,
+        "per_layer": per_layer,
+    }
