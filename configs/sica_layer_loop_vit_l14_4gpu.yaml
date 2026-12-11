@@ -1,0 +1,49 @@
+# SICA Plan B: Weight-Tied Layer-Looped LoRA (4-GPU DDP)
+# Strictly controlled comparison against `sica_vit_l14_4gpu.yaml`:
+#   Same backbone (CLIP ViT-L/14 frozen), r=8, alpha=16, batch=4x24=96, 10 epochs,
+#   AdamW, cosine 1e-4->1e-5, weight_decay=0.05, seed=42, BCE loss.
+#   ONLY change: `lora_type: layer_loop` with G=4 stages (6 layers share 1 LoRA basis
+#   per stage, relaxed by a lightweight r-dim per-layer scale vector s_l in R^8).
+#   Trainable params: 197,761 (6x parameter compression vs baseline 1,180,417, -83.2%).
+
+model_name: ViT-L/14
+num_classes: 1
+lora_r: 8
+lora_alpha: 16.0
+lora_qkv: qkv
+lora_apply_out_proj: true
+lora_type: layer_loop
+loop_groups: 4
+loop_layer_scale: true
+tune_mode: lora
+pretrained: true
+
+train_manifest: ${TRAIN_MANIFEST}
+val_manifest: ${VAL_MANIFEST}
+path_prefix_from: ${PATH_PREFIX_FROM}
+path_prefix_to: ${PATH_PREFIX_TO}
+image_size: 224
+norm_type: clip
+domain_mode: unified
+target_domain: ""
+
+epochs: 10
+batch_size: 24
+val_batch_size: 64
+accum_iter: 1
+lr: 1.0e-4
+min_lr: 1.0e-5
+warmup_epochs: 0.0
+weight_decay: 0.05
+betas: [0.9, 0.999]
+max_grad_norm: 0.0
+
+output_dir: ./outputs/sica_layer_loop_vit_l14_r8_g4_4gpu
+seed: 42
+num_workers: 4
+use_amp: true
+val_every: 1
+log_interval: 50
+save_all_epochs: false
+save_epoch0: false
+select_metric: AUC

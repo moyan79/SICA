@@ -66,6 +66,8 @@ def load_model_from_checkpoint(
     loop_act_val = str(cfg.get("loop_activation", "gelu"))
     loop_inj_val = bool(cfg.get("loop_input_injection", True))
     loop_norm_val = bool(cfg.get("loop_use_norm", True))
+    loop_groups_val = int(cfg.get("loop_groups", 4))
+    loop_layer_scale_val = bool(cfg.get("loop_layer_scale", True))
 
     model = CLIP_LORA_PURE(
         name=m_name,
@@ -80,6 +82,8 @@ def load_model_from_checkpoint(
         loop_activation=loop_act_val,
         loop_input_injection=loop_inj_val,
         loop_use_norm=loop_norm_val,
+        loop_groups=loop_groups_val,
+        loop_layer_scale=loop_layer_scale_val,
         tune_mode=mode_val,
         clip_weight_path=clip_weight_path or None,
         clip_cache_dir=clip_cache_dir or None,

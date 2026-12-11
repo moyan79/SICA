@@ -310,6 +310,107 @@ class TestSICAModelAndLoRA(unittest.TestCase):
         self.assertFalse(torch.equal(wg_before, blk0.in_proj_lora.gate_proj.weight.detach()))
         self.assertFalse(torch.equal(bg_before, blk0.in_proj_lora.gate_bias.detach()))
 
+    def test_layer_loop_plan_b_params_sharing_and_reload(self):
+        """Plan B Weight-Tied Layer-Looped LoRA: 6x fewer params, shared basis grads, clean save/reload."""
+        m_large = CLIP_LORA_PURE(
+            name="ViT-L/14",
+            lora_r=8,
+            lora_alpha=16.0,
+            lora_type="layer_loop",
+            loop_groups=4,
+            loop_layer_scale=True,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        stats = m_large.parameter_summary()
+        # 4 groups * (32768 + 16384) = 196608 shared + 48 * 8 = 384 layer_scale + 769 fc = 197,761
+        self.assertEqual(stats["lora_type"], "layer_loop")
+        self.assertEqual(stats["loop_groups"], 4)
+        self.assertEqual(stats["num_shared_bases"], 8)
+        self.assertEqual(stats["num_lora_modules"], 48)
+        self.assertEqual(stats["trainable"], 197_761)
+        self.assertEqual(stats["frozen"], 427_616_513)
+
+        # Tiny 2-block model with loop_groups=1 -> both blocks share the exact same in_proj & out_proj basis
+        torch.manual_seed(55)
+        m_b = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="layer_loop",
+            loop_groups=1,
+            loop_layer_scale=True,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        self.assertEqual(len(m_b.shared_lora_bases), 2)
+        blk0 = m_b.model.visual.transformer.resblocks[0].attn
+        blk1 = m_b.model.visual.transformer.resblocks[1].attn
+        self.assertIs(blk0.parametrizations.in_proj_weight[0].basis, blk1.parametrizations.in_proj_weight[0].basis)
+
+        w0_before = blk0.parametrizations.in_proj_weight.original.detach().clone()
+        s0_before = blk0.parametrizations.in_proj_weight[0].layer_scale.detach().clone()
+        s1_before = blk1.parametrizations.in_proj_weight[0].layer_scale.detach().clone()
+
+        x = torch.randn(4, 3, 224, 224)
+        y = torch.tensor([0.0, 1.0, 0.0, 1.0])
+        opt = torch.optim.AdamW([p for p in m_b.parameters() if p.requires_grad], lr=1e-2)
+        m_b.train()
+        for _ in range(3):
+            opt.zero_grad()
+            loss = m_b(x, y)["backward_loss"]
+            loss.backward()
+            opt.step()
+
+        self.assertTrue(torch.equal(w0_before, blk0.parametrizations.in_proj_weight.original.detach()))
+        self.assertFalse(torch.equal(s0_before, blk0.parametrizations.in_proj_weight[0].layer_scale.detach()))
+        self.assertFalse(torch.equal(s1_before, blk1.parametrizations.in_proj_weight[0].layer_scale.detach()))
+        # Per-layer scales diverge between block 0 and block 1 despite shared basis!
+        self.assertFalse(
+            torch.allclose(
+                blk0.parametrizations.in_proj_weight[0].layer_scale.detach(),
+                blk1.parametrizations.in_proj_weight[0].layer_scale.detach(),
+            )
+        )
+
+        # Save, audit via verify_checkpoint, reload via load_model_from_checkpoint, verify exact match
+        m_b.eval()
+        with torch.no_grad():
+            expected_logit = m_b(x)["logit"]
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_p = Path(tmp) / "layer_loop.pth"
+            torch.save(
+                {
+                    "model": m_b.state_dict(),
+                    "epoch": 0,
+                    "config": {
+                        "model_name": "ViT-Tiny-Test",
+                        "lora_r": 4,
+                        "lora_alpha": 8.0,
+                        "lora_type": "layer_loop",
+                        "loop_groups": 1,
+                        "loop_layer_scale": True,
+                        "tune_mode": "lora",
+                    },
+                },
+                ckpt_p,
+            )
+            audit = verify_checkpoint(ckpt_p)
+            self.assertTrue(audit["passed"])
+            self.assertEqual(audit["num_lora_A"], 2)
+            self.assertEqual(audit["num_lora_B"], 2)
+            self.assertEqual(audit["loop_extra_elements"], 16)  # 4 layers * r=4
+
+            reloaded = load_model_from_checkpoint(
+                checkpoint_path=str(ckpt_p),
+                model_name="", lora_r=None, lora_alpha=None, lora_qkv="",
+                lora_apply_out_proj=None, tune_mode="",
+                clip_weight_path="", clip_cache_dir="",
+                pretrained=False, device=torch.device("cpu"),
+            )
+            with torch.no_grad():
+                self.assertTrue(torch.allclose(expected_logit, reloaded(x)["logit"], atol=1e-6))
+
 
 class TestSpectralAndMetrics(unittest.TestCase):
     def test_svd_equations_2_to_8_identities(self):

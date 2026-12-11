@@ -100,6 +100,82 @@ class LoRAParametrization(nn.Module):
         return W + dW
 
 
+class SharedLoRABasis(nn.Module):
+    """Shared low-rank basis (A_g, B_g) looped/reused across multiple transformer layers (Plan B)."""
+
+    def __init__(
+        self,
+        out_features: int,
+        in_features: int,
+        r: int = 8,
+        alpha: float = 16.0,
+        row_mask: Optional[torch.Tensor] = None,
+    ):
+        super().__init__()
+        if r <= 0:
+            raise ValueError(f"LoRA rank r must be positive, got {r}")
+        self.out_features = int(out_features)
+        self.in_features = int(in_features)
+        self.r = int(r)
+        self.alpha = float(alpha)
+        self.scaling = float(alpha) / float(r)
+
+        self.A = nn.Parameter(torch.zeros(self.r, self.in_features))
+        self.B = nn.Parameter(torch.zeros(self.out_features, self.r))
+        nn.init.kaiming_uniform_(self.A, a=5 ** 0.5)
+        nn.init.zeros_(self.B)
+
+        if row_mask is not None:
+            self.register_buffer("row_mask", row_mask.float())
+        else:
+            self.row_mask = None
+
+
+class LayerLoopedLoRAParametrization(nn.Module):
+    """Per-layer parametrization referencing a shared LoRA basis + lightweight layer scale s_l in R^r.
+
+    Formula (Plan B, inspired by Relaxed Recursive Transformers):
+        ΔW_l = (alpha / r) * (B_{g(l)} * diag(s_l) * A_{g(l)}) [* row_mask]
+
+    Note: The shared basis is stored inside a plain Python 1-tuple `self._basis_ref`
+    so PyTorch registers A/B ONLY ONCE on the parent `CLIP_LORA_PURE.shared_lora_bases`
+    (clean state_dict, zero parameter duplication in optimizer/DDP).
+    """
+
+    def __init__(self, shared_basis: SharedLoRABasis, use_layer_scale: bool = True):
+        super().__init__()
+        self._basis_ref = (shared_basis,)
+        self.r = shared_basis.r
+        self.scaling = shared_basis.scaling
+        self.use_layer_scale = bool(use_layer_scale)
+        self.enabled = True
+        if self.use_layer_scale:
+            self.layer_scale = nn.Parameter(torch.ones(self.r))
+        else:
+            self.layer_scale = None
+
+    @property
+    def basis(self) -> SharedLoRABasis:
+        return self._basis_ref[0]
+
+    def delta_weight(self) -> torch.Tensor:
+        b = self.basis
+        if self.layer_scale is not None:
+            scaled_A = self.layer_scale.to(dtype=b.A.dtype, device=b.A.device).view(-1, 1) * b.A
+        else:
+            scaled_A = b.A
+        dW = (b.B @ scaled_A) * b.scaling
+        if b.row_mask is not None:
+            dW = dW * b.row_mask.to(dtype=dW.dtype, device=dW.device)
+        return dW
+
+    def forward(self, W: torch.Tensor) -> torch.Tensor:
+        if not self.enabled:
+            return W
+        dW = self.delta_weight().to(dtype=W.dtype, device=W.device)
+        return W + dW
+
+
 def _build_activation(name: str) -> nn.Module:
     key = name.lower().strip()
     if key == "gelu":

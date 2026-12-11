@@ -44,12 +44,21 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
         epoch = None
         config = {}
 
-    lora_a_keys = [k for k in sd if k.endswith(".0.A") or k.endswith("_lora.A") or k.endswith(".lora.A")]
-    lora_b_keys = [k for k in sd if k.endswith(".0.B") or k.endswith("_lora.B") or k.endswith(".lora.B")]
+    lora_a_keys = [
+        k for k in sd
+        if k.endswith(".0.A") or k.endswith("_lora.A") or k.endswith(".lora.A")
+        or (k.startswith("shared_lora_bases.") and k.endswith(".A"))
+    ]
+    lora_b_keys = [
+        k for k in sd
+        if k.endswith(".0.B") or k.endswith("_lora.B") or k.endswith(".lora.B")
+        or (k.startswith("shared_lora_bases.") and k.endswith(".B"))
+    ]
     loop_extra_keys = [
         k for k in sd
         if (".loop_proj." in k or ".loop_norm." in k or k.endswith(".gammas")
-            or ".gate_proj." in k or k.endswith(".gate_bias"))
+            or ".gate_proj." in k or k.endswith(".gate_bias")
+            or k.endswith(".layer_scale"))
     ]
     fc_keys = [k for k in sd if k.startswith("fc.")]
 
