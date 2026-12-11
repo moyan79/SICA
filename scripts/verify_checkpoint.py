@@ -48,7 +48,8 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
     lora_b_keys = [k for k in sd if k.endswith(".0.B") or k.endswith("_lora.B") or k.endswith(".lora.B")]
     loop_extra_keys = [
         k for k in sd
-        if (".loop_proj." in k or ".loop_norm." in k or k.endswith(".gammas"))
+        if (".loop_proj." in k or ".loop_norm." in k or k.endswith(".gammas")
+            or ".gate_proj." in k or k.endswith(".gate_bias"))
     ]
     fc_keys = [k for k in sd if k.startswith("fc.")]
 

@@ -47,7 +47,7 @@ class TrainConfig:
     lora_alpha: float = 16.0
     lora_qkv: str = "qkv"
     lora_apply_out_proj: bool = True
-    lora_type: str = "standard"  # standard | loop
+    lora_type: str = "standard"  # standard | loop | gated_loop
     loop_steps: int = 3
     loop_init_gamma: float = 0.1
     loop_activation: str = "gelu"
@@ -246,7 +246,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
     eff_batch = cfg.batch_size * world_size * cfg.accum_iter
     _log(
         f"Starting SICA training | mode={cfg.tune_mode} lora_type={cfg.lora_type}"
-        f"(T={cfg.loop_steps if cfg.lora_type == 'loop' else 0}) backbone={cfg.model_name} "
+        f"(T={cfg.loop_steps if cfg.lora_type in {'loop', 'gated_loop'} else 0}) backbone={cfg.model_name} "
         f"r={cfg.lora_r} alpha={cfg.lora_alpha} domain_mode={cfg.domain_mode}({cfg.target_domain or 'all'})",
         log_file,
         is_main,

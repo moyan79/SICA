@@ -36,7 +36,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--lora-alpha", type=float, default=None)
     p.add_argument("--lora-qkv", type=str, default=None)
     p.add_argument("--no-out-proj-lora", action="store_true", default=False)
-    p.add_argument("--lora-type", type=str, choices=["standard", "loop"], default=None)
+    p.add_argument("--lora-type", type=str, choices=["standard", "loop", "gated_loop"], default=None)
     p.add_argument("--loop-steps", type=int, default=None)
     p.add_argument("--loop-init-gamma", type=float, default=None)
     p.add_argument("--loop-activation", type=str, choices=["gelu", "silu", "relu", "tanh"], default=None)

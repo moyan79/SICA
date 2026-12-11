@@ -11,6 +11,7 @@ Faithful, self-contained PyTorch reproduction of:
 |---|---|---|
 | **Sec. 4.2 & 5.1 / App. E.1** | SICA Unified Training (`CLIP ViT-L/14` frozen + Attention LoRA `r=8, α=16`, AdamW, Cosine `1e-4→1e-5`, 10 epochs, global batch 96, BCE loss) | `scripts/train.py`, `configs/sica_vit_l14_4gpu.yaml`, `configs/sica_vit_l14_1gpu.yaml` |
 | **Extension (Plan A)** | **State-Looped LoRA** (`lora_type=loop`, `T=3` recurrent bottleneck refinement inside $r$-dim LoRA subspace with frozen $W_0$) | `configs/sica_loop_vit_l14_4gpu.yaml`, `configs/sica_loop_vit_l14_1gpu.yaml` |
+| **Extension (Plan A+)** | **Gated Looped LoRA** (`lora_type=gated_loop`, input- & step-adaptive sigmoid gating $g^{(t)} \in (0,1)^r$ over recurrent bottleneck steps) | `configs/sica_gated_loop_vit_l14_4gpu.yaml`, `configs/sica_gated_loop_vit_l14_1gpu.yaml` |
 | **Sec. 5.2 (Tables 2, 6–8)** | Full ID & 4-Domain OOD Evaluation (both **Paper Macro-over-Types** & **Direct Split Micro/Macro** protocols for ACC / AUC / AP / F1) | `scripts/evaluate.py`, `scripts/aggregate_metrics.py`, `scripts/run_eval_all.sh` |
 | **Sec. 4.3 (Eq. 2–8, Fig. 5)** | SVD Spectral Analysis of $\Delta W$ vs $W_0$ (Outside Energy Ratio $r_k^L, r_k^R$ & Cosine Similarity $\text{sim}_k^L, \text{sim}_k^R$ for SICA vs FFT) | `scripts/spectral_analysis.py` |
 | **Sec. 5.3 (Table 3, Fig. 7)** | Feature Space Reconstruction Analysis: Single-Domain (SD), Leave-One-Domain-Out (LODO), and Unified comparison | `configs/sica_sd_template.yaml`, `configs/sica_lodo_template.yaml`, `scripts/run_sd_lodo.sh` |

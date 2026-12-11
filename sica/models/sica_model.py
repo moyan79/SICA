@@ -111,8 +111,10 @@ class CLIP_LORA_PURE(nn.Module):
         self.lora_qkv_set = parse_qkv_spec(lora_qkv)
 
         self.lora_type = lora_type.lower().strip()
-        if self.lora_type not in {"standard", "loop"}:
-            raise ValueError(f"Unknown lora_type={lora_type!r}; expected 'standard' or 'loop'.")
+        if self.lora_type not in {"standard", "loop", "gated_loop"}:
+            raise ValueError(
+                f"Unknown lora_type={lora_type!r}; expected 'standard', 'loop', or 'gated_loop'."
+            )
         self.loop_steps = int(loop_steps)
         self.loop_init_gamma = float(loop_init_gamma)
         self.loop_activation = str(loop_activation)
@@ -155,6 +157,7 @@ class CLIP_LORA_PURE(nn.Module):
             loop_activation=self.loop_activation,
             loop_input_injection=self.loop_input_injection,
             loop_use_norm=self.loop_use_norm,
+            loop_gated=(self.lora_type == "gated_loop"),
             row_mask=row_mask,
         )
 
@@ -396,7 +399,7 @@ class CLIP_LORA_PURE(nn.Module):
             "frozen": int(total - trainable),
             "num_lora_modules": len(self._lora_params),
             "lora_type": self.lora_type,
-            "loop_steps": self.loop_steps if self.lora_type == "loop" else 0,
+            "loop_steps": self.loop_steps if self.lora_type in {"loop", "gated_loop"} else 0,
         }
 
     def forward(

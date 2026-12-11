@@ -245,6 +245,71 @@ class TestSICAModelAndLoRA(unittest.TestCase):
                 p_dis = model(x)["logit"]
         self.assertFalse(torch.allclose(p_en, p_dis, atol=1e-6))
 
+    def test_gated_looped_lora_params_init_and_updates(self):
+        """Plan A+ Gated Looped LoRA: exact param count, B=0 CLIP identity, and gate updates."""
+        m_large = CLIP_LORA_PURE(
+            name="ViT-L/14",
+            lora_r=8,
+            lora_alpha=16.0,
+            lora_type="gated_loop",
+            loop_steps=3,
+            loop_init_gamma=0.2,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        stats = m_large.parameter_summary()
+        # 91 (static loop) + 128 (W_g: 8x16) + 24 (b_g: 3x8) = 243 extra params/module
+        self.assertEqual(stats["lora_type"], "gated_loop")
+        self.assertEqual(stats["loop_steps"], 3)
+        self.assertEqual(stats["trainable"], 1_180_417 + 48 * 243)
+        self.assertEqual(stats["frozen"], 427_616_513)
+
+        torch.manual_seed(99)
+        m_std = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="standard",
+            tune_mode="lora",
+            pretrained=False,
+        )
+        torch.manual_seed(99)
+        m_gated = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="gated_loop",
+            loop_steps=3,
+            loop_init_gamma=0.2,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        m_gated.fc.load_state_dict(m_std.fc.state_dict())
+        x = torch.randn(4, 3, 224, 224)
+        y = torch.tensor([0.0, 1.0, 0.0, 1.0])
+
+        m_std.eval()
+        m_gated.eval()
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(m_std(x)["logit"], m_gated(x)["logit"], atol=1e-5))
+
+        blk0 = m_gated.model.visual.transformer.resblocks[0].attn
+        w0_before = blk0.base_attn.in_proj_weight.detach().clone()
+        wg_before = blk0.in_proj_lora.gate_proj.weight.detach().clone()
+        bg_before = blk0.in_proj_lora.gate_bias.detach().clone()
+
+        opt = torch.optim.AdamW([p for p in m_gated.parameters() if p.requires_grad], lr=1e-2)
+        m_gated.train()
+        for _ in range(3):
+            opt.zero_grad()
+            loss = m_gated(x, y)["backward_loss"]
+            loss.backward()
+            opt.step()
+
+        self.assertTrue(torch.equal(w0_before, blk0.base_attn.in_proj_weight.detach()))
+        self.assertFalse(torch.equal(wg_before, blk0.in_proj_lora.gate_proj.weight.detach()))
+        self.assertFalse(torch.equal(bg_before, blk0.in_proj_lora.gate_bias.detach()))
+
 
 class TestSpectralAndMetrics(unittest.TestCase):
     def test_svd_equations_2_to_8_identities(self):

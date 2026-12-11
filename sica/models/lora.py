@@ -133,6 +133,7 @@ class LoopedLoRABranch(nn.Module):
         loop_activation: str = "gelu",
         loop_input_injection: bool = True,
         loop_use_norm: bool = True,
+        loop_gated: bool = False,
         row_mask: Optional[torch.Tensor] = None,
     ):
         super().__init__()
@@ -149,6 +150,7 @@ class LoopedLoRABranch(nn.Module):
         self.loop_steps = int(loop_steps)
         self.loop_input_injection = bool(loop_input_injection)
         self.loop_use_norm = bool(loop_use_norm)
+        self.loop_gated = bool(loop_gated)
         self.enabled = True
 
         self.A = nn.Parameter(torch.zeros(self.r, self.in_features))
@@ -163,11 +165,21 @@ class LoopedLoRABranch(nn.Module):
             nn.init.zeros_(self.loop_proj.bias)
             self.act = _build_activation(loop_activation)
             self.gammas = nn.Parameter(torch.full((self.loop_steps,), float(loop_init_gamma)))
+            if self.loop_gated:
+                # Input- & step-adaptive sigmoid gate: g^(t) = sigmoid(W_g [LN(z^(t-1)); z^(0)] + b_g^(t))
+                self.gate_proj = nn.Linear(2 * self.r, self.r, bias=False)
+                nn.init.normal_(self.gate_proj.weight, mean=0.0, std=0.02)
+                self.gate_bias = nn.Parameter(torch.zeros(self.loop_steps, self.r))
+            else:
+                self.gate_proj = None
+                self.gate_bias = None
         else:
             self.loop_norm = None
             self.loop_proj = None
             self.act = None
             self.gammas = None
+            self.gate_proj = None
+            self.gate_bias = None
 
         if row_mask is not None:
             self.register_buffer("row_mask", row_mask.float().view(-1))
@@ -197,16 +209,22 @@ class LoopedLoRABranch(nn.Module):
         z = z0
         if self.loop_steps > 0:
             for t in range(self.loop_steps):
-                h = self.loop_norm(z)
+                z_norm = self.loop_norm(z)
                 h = F.linear(
-                    h,
-                    self.loop_proj.weight.to(dtype=h.dtype),
-                    self.loop_proj.bias.to(dtype=h.dtype),
+                    z_norm,
+                    self.loop_proj.weight.to(dtype=z_norm.dtype),
+                    self.loop_proj.bias.to(dtype=z_norm.dtype),
                 )
                 if self.loop_input_injection:
                     h = h + z0
                 h = self.act(h)
-                z = z + self.gammas[t].to(dtype=z.dtype) * h
+                if self.loop_gated and self.gate_proj is not None and self.gate_bias is not None:
+                    gate_in = torch.cat([z_norm, z0], dim=-1)
+                    g_logit = F.linear(gate_in, self.gate_proj.weight.to(dtype=gate_in.dtype))
+                    g = torch.sigmoid(g_logit + self.gate_bias[t].to(dtype=g_logit.dtype))
+                    z = z + self.gammas[t].to(dtype=z.dtype) * (g * h)
+                else:
+                    z = z + self.gammas[t].to(dtype=z.dtype) * h
 
         out = F.linear(z, self.B.to(dtype=z.dtype)) * self.scaling
         if self.row_mask is not None:
