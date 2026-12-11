@@ -25,6 +25,7 @@ from sica.engine.lr_scheduler import compute_cosine_lr
 from sica.engine.trainer import TrainConfig, run_training
 from sica.models.clip_backbone import build_clip_model, load_clip_backbone
 from sica.models.sica_model import CLIP_LORA_PURE
+from scripts.evaluate import load_model_from_checkpoint
 from scripts.verify_checkpoint import verify_checkpoint
 
 
@@ -131,6 +132,118 @@ class TestSICAModelAndLoRA(unittest.TestCase):
         x = torch.randn(2, 3, 224, 224)
         with torch.no_grad():
             self.assertTrue(torch.allclose(clip_m.encode_image(x), rebuilt.encode_image(x), atol=1e-6))
+
+    def test_looped_lora_vit_l14_parameter_count(self):
+        """Plan A adds only 91 params/module (4,368 total across 48 modules, +0.37%)."""
+        model = CLIP_LORA_PURE(
+            name="ViT-L/14",
+            lora_r=8,
+            lora_alpha=16.0,
+            lora_type="loop",
+            loop_steps=3,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        stats = model.parameter_summary()
+        self.assertEqual(stats["lora_type"], "loop")
+        self.assertEqual(stats["loop_steps"], 3)
+        self.assertEqual(stats["num_lora_modules"], 48)
+        self.assertEqual(stats["trainable"], 1_180_417 + 48 * 91)
+        self.assertEqual(stats["frozen"], 427_616_513)
+
+    def test_looped_lora_init_identity_and_t0_equivalence(self):
+        """Verify B=0 matches frozen CLIP identically and T=0 matches standard linear LoRA."""
+        torch.manual_seed(123)
+        m_std = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="standard",
+            tune_mode="lora",
+            pretrained=False,
+        )
+        torch.manual_seed(123)
+        m_loop = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="loop",
+            loop_steps=3,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        # Copy exact fc & base CLIP weights
+        m_loop.fc.load_state_dict(m_std.fc.state_dict())
+        # Both start at B=0 so outputs must match frozen CLIP identically
+        x = torch.randn(3, 3, 224, 224)
+        m_std.eval()
+        m_loop.eval()
+        with torch.no_grad():
+            out_std = m_std(x)["logit"]
+            out_loop = m_loop(x)["logit"]
+        self.assertTrue(torch.allclose(out_std, out_loop, atol=1e-5))
+
+        # Now verify T=0 with non-zero A, B matches standard LoRA identically
+        torch.manual_seed(123)
+        m_t0 = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="loop",
+            loop_steps=0,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        m_t0.fc.load_state_dict(m_std.fc.state_dict())
+        with torch.no_grad():
+            for lp_s, lp_t in zip(m_std._lora_params, m_t0._lora_params):
+                lp_s.A.normal_(0, 0.05)
+                lp_s.B.normal_(0, 0.05)
+                lp_t.A.copy_(lp_s.A)
+                lp_t.B.copy_(lp_s.B)
+            self.assertTrue(torch.allclose(m_std(x)["logit"], m_t0(x)["logit"], atol=1e-5))
+
+    def test_looped_lora_freeze_and_multi_step_updates(self):
+        """Verify frozen W_0 stays byte-identical while A, B, loop_proj, and gammas all update."""
+        torch.manual_seed(7)
+        model = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="loop",
+            loop_steps=3,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        blk0_attn = model.model.visual.transformer.resblocks[0].attn
+        w0_in_before = blk0_attn.base_attn.in_proj_weight.detach().clone()
+        w0_out_before = blk0_attn.base_attn.out_proj.weight.detach().clone()
+        m_before = blk0_attn.in_proj_lora.loop_proj.weight.detach().clone()
+        g_before = blk0_attn.in_proj_lora.gammas.detach().clone()
+
+        x = torch.randn(4, 3, 224, 224)
+        y = torch.tensor([0.0, 1.0, 0.0, 1.0])
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
+        model.train()
+        for _ in range(3):
+            opt.zero_grad()
+            loss = model(x, y)["backward_loss"]
+            loss.backward()
+            opt.step()
+
+        # Frozen CLIP weights strictly untouched
+        self.assertTrue(torch.equal(w0_in_before, blk0_attn.base_attn.in_proj_weight.detach()))
+        self.assertTrue(torch.equal(w0_out_before, blk0_attn.base_attn.out_proj.weight.detach()))
+        # Loop operator M and damping gammas updated
+        self.assertFalse(torch.equal(m_before, blk0_attn.in_proj_lora.loop_proj.weight.detach()))
+        self.assertFalse(torch.equal(g_before, blk0_attn.in_proj_lora.gammas.detach()))
+
+        model.eval()
+        with torch.no_grad():
+            p_en = model(x)["logit"]
+            with model.lora_disabled():
+                p_dis = model(x)["logit"]
+        self.assertFalse(torch.allclose(p_en, p_dis, atol=1e-6))
 
 
 class TestSpectralAndMetrics(unittest.TestCase):
@@ -358,6 +471,72 @@ class TestEndToEndSyntheticPipeline(unittest.TestCase):
             for k in (2, 8, 16):
                 self.assertGreaterEqual(spec["mean_over_layers"][k]["r_L"], 0.0)
                 self.assertLessEqual(spec["mean_over_layers"][k]["r_L"], 1.0)
+
+            # Also verify Plan A State-Looped LoRA end-to-end train -> verify -> auto-reload eval -> SVD
+            loop_out = tmp_dir / "run_loop_out"
+            loop_cfg = TrainConfig(
+                model_name="ViT-Tiny-Test",
+                lora_r=4,
+                lora_alpha=8.0,
+                lora_type="loop",
+                loop_steps=3,
+                tune_mode="lora",
+                pretrained=False,
+                train_manifest=str(train_json),
+                val_manifest=str(val_json),
+                path_prefix_from="/fake_prefix/",
+                path_prefix_to=str(img_dir) + "/",
+                epochs=2,
+                batch_size=4,
+                val_batch_size=4,
+                accum_iter=2,
+                lr=1e-3,
+                min_lr=1e-4,
+                num_workers=0,
+                use_amp=False,
+                output_dir=str(loop_out),
+                log_interval=0,
+            )
+            loop_summary = run_training(loop_cfg)
+            self.assertEqual(loop_summary["status"], "completed")
+            loop_ckpt = loop_out / "checkpoint-last.pth"
+            loop_audit = verify_checkpoint(loop_ckpt)
+            self.assertTrue(loop_audit["passed"])
+            self.assertEqual(loop_audit["num_lora_A"], 4)
+            self.assertGreater(loop_audit["loop_extra_elements"], 0)
+
+            reloaded = load_model_from_checkpoint(
+                checkpoint_path=str(loop_ckpt),
+                model_name="",
+                lora_r=None,
+                lora_alpha=None,
+                lora_qkv="",
+                lora_apply_out_proj=None,
+                tune_mode="",
+                clip_weight_path="",
+                clip_cache_dir="",
+                pretrained=False,
+                device=torch.device("cpu"),
+            )
+            self.assertEqual(reloaded.lora_type, "loop")
+            self.assertEqual(reloaded.loop_steps, 3)
+            loop_metrics = dump_predictions(
+                model=reloaded,
+                samples=val_loaded,
+                out_csv=tmp_dir / "eval_loop" / "val.csv",
+                device=torch.device("cpu"),
+                batch_size=4,
+                num_workers=0,
+                use_amp=False,
+                split_name="val_loop",
+                log_interval=0,
+            )
+            self.assertEqual(loop_metrics["n_evaluated"], 16)
+            self.assertEqual(loop_metrics["n_skipped"], 1)
+
+            loop_sd = torch.load(loop_ckpt, map_location="cpu", weights_only=False)["model"]
+            loop_pairs = extract_attention_deltas_from_sica_state(loop_sd, lora_alpha=8.0, lora_r=4)
+            self.assertEqual(len(loop_pairs), 4)
 
 
 if __name__ == "__main__":

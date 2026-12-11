@@ -44,8 +44,12 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
         epoch = None
         config = {}
 
-    lora_a_keys = [k for k in sd if k.endswith(".0.A")]
-    lora_b_keys = [k for k in sd if k.endswith(".0.B")]
+    lora_a_keys = [k for k in sd if k.endswith(".0.A") or k.endswith("_lora.A") or k.endswith(".lora.A")]
+    lora_b_keys = [k for k in sd if k.endswith(".0.B") or k.endswith("_lora.B") or k.endswith(".lora.B")]
+    loop_extra_keys = [
+        k for k in sd
+        if (".loop_proj." in k or ".loop_norm." in k or k.endswith(".gammas"))
+    ]
     fc_keys = [k for k in sd if k.startswith("fc.")]
 
     total_numel = 0
@@ -57,6 +61,7 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
                 non_finite_keys.append(k)
 
     lora_numel = sum(int(sd[k].numel()) for k in lora_a_keys + lora_b_keys)
+    loop_extra_numel = sum(int(sd[k].numel()) for k in loop_extra_keys if isinstance(sd[k], torch.Tensor))
     fc_numel = sum(int(sd[k].numel()) for k in fc_keys if isinstance(sd[k], torch.Tensor))
 
     return {
@@ -71,8 +76,9 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
         "num_lora_A": len(lora_a_keys),
         "num_lora_B": len(lora_b_keys),
         "lora_elements": lora_numel,
+        "loop_extra_elements": loop_extra_numel,
         "fc_elements": fc_numel,
-        "trainable_lora_plus_fc_elements": lora_numel + fc_numel,
+        "trainable_lora_plus_fc_elements": lora_numel + loop_extra_numel + fc_numel,
         "non_finite_keys": non_finite_keys,
         "passed": (len(non_finite_keys) == 0 and len(fc_keys) >= 2),
     }

@@ -47,6 +47,8 @@ def load_model_from_checkpoint(
     clip_cache_dir: str,
     pretrained: bool,
     device: torch.device,
+    lora_type: str = "",
+    loop_steps: int = None,
 ) -> CLIP_LORA_PURE:
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     cfg = ckpt.get("config", {}) if isinstance(ckpt, dict) else {}
@@ -58,6 +60,12 @@ def load_model_from_checkpoint(
     qkv_val = lora_qkv or cfg.get("lora_qkv", "qkv")
     out_proj_val = lora_apply_out_proj if lora_apply_out_proj is not None else bool(cfg.get("lora_apply_out_proj", True))
     mode_val = tune_mode or cfg.get("tune_mode", "lora")
+    lora_type_val = lora_type or cfg.get("lora_type", "standard")
+    loop_steps_val = loop_steps if loop_steps is not None else int(cfg.get("loop_steps", 3))
+    loop_init_gamma_val = float(cfg.get("loop_init_gamma", 0.1))
+    loop_act_val = str(cfg.get("loop_activation", "gelu"))
+    loop_inj_val = bool(cfg.get("loop_input_injection", True))
+    loop_norm_val = bool(cfg.get("loop_use_norm", True))
 
     model = CLIP_LORA_PURE(
         name=m_name,
@@ -66,6 +74,12 @@ def load_model_from_checkpoint(
         lora_alpha=alpha_val,
         lora_qkv=qkv_val,
         lora_apply_out_proj=out_proj_val,
+        lora_type=lora_type_val,
+        loop_steps=loop_steps_val,
+        loop_init_gamma=loop_init_gamma_val,
+        loop_activation=loop_act_val,
+        loop_input_injection=loop_inj_val,
+        loop_use_norm=loop_norm_val,
         tune_mode=mode_val,
         clip_weight_path=clip_weight_path or None,
         clip_cache_dir=clip_cache_dir or None,
@@ -124,6 +138,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lora-r", type=int, default=None)
     p.add_argument("--lora-alpha", type=float, default=None)
     p.add_argument("--lora-qkv", default="")
+    p.add_argument("--lora-type", default="")
+    p.add_argument("--loop-steps", type=int, default=None)
     p.add_argument("--tune-mode", default="")
     p.add_argument("--clip-weight-path", default=os.environ.get("CLIP_WEIGHT_PATH", ""))
     p.add_argument("--clip-cache-dir", default=os.environ.get("CLIP_CACHE_DIR", ""))
@@ -165,6 +181,8 @@ def main() -> None:
         lora_qkv=args.lora_qkv,
         lora_apply_out_proj=None,
         tune_mode=args.tune_mode,
+        lora_type=args.lora_type,
+        loop_steps=args.loop_steps,
         clip_weight_path=args.clip_weight_path,
         clip_cache_dir=args.clip_cache_dir,
         pretrained=not args.no_pretrained,

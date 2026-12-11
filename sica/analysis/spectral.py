@@ -106,26 +106,49 @@ def extract_attention_deltas_from_sica_state(
     pairs: List[Tuple[str, torch.Tensor, torch.Tensor]] = []
 
     for key, orig_w in state_dict.items():
-        if not key.endswith(".original"):
-            continue
-        if ".parametrizations." not in key:
-            continue
-        prefix = key[: -len(".original")]
-        key_A = f"{prefix}.0.A"
-        key_B = f"{prefix}.0.B"
-        if key_A not in state_dict or key_B not in state_dict:
+        # Case 1: standard LoRA parametrization (*.parametrizations.<attr>.original)
+        if key.endswith(".original") and ".parametrizations." in key:
+            prefix = key[: -len(".original")]
+            key_A = f"{prefix}.0.A"
+            key_B = f"{prefix}.0.B"
+            if key_A not in state_dict or key_B not in state_dict:
+                continue
+
+            A = state_dict[key_A].detach().float()
+            B = state_dict[key_B].detach().float()
+            r_actual = int(A.shape[0])
+            scale = float(lora_alpha) / float(r_actual) if r_actual > 0 else scaling
+            dW = (B @ A) * scale
+            mask_key = f"{prefix}.0.row_mask"
+            if mask_key in state_dict and state_dict[mask_key] is not None:
+                dW = dW * state_dict[mask_key].detach().float()
+
+            pairs.append((prefix, orig_w.detach().float(), dW))
             continue
 
-        A = state_dict[key_A].detach().float()
-        B = state_dict[key_B].detach().float()
-        r_actual = int(A.shape[0])
-        scale = float(lora_alpha) / float(r_actual) if r_actual > 0 else scaling
-        dW = (B @ A) * scale
-        mask_key = f"{prefix}.0.row_mask"
-        if mask_key in state_dict and state_dict[mask_key] is not None:
-            dW = dW * state_dict[mask_key].detach().float()
-
-        pairs.append((prefix, orig_w.detach().float(), dW))
+        # Case 2: Plan A State-Looped LoRA (base_attn + in_proj_lora/out_proj_lora)
+        if key.endswith(".base_attn.in_proj_weight"):
+            prefix = key[: -len(".base_attn.in_proj_weight")]
+            lora_prefix = f"{prefix}.in_proj_lora"
+            if f"{lora_prefix}.A" in state_dict and f"{lora_prefix}.B" in state_dict:
+                A = state_dict[f"{lora_prefix}.A"].detach().float()
+                B = state_dict[f"{lora_prefix}.B"].detach().float()
+                r_actual = int(A.shape[0])
+                scale = float(lora_alpha) / float(r_actual) if r_actual > 0 else scaling
+                dW = (B @ A) * scale
+                if f"{lora_prefix}.row_mask" in state_dict:
+                    dW = dW * state_dict[f"{lora_prefix}.row_mask"].detach().float().view(-1, 1)
+                pairs.append((lora_prefix, orig_w.detach().float(), dW))
+        elif key.endswith(".base_attn.out_proj.weight"):
+            prefix = key[: -len(".base_attn.out_proj.weight")]
+            lora_prefix = f"{prefix}.out_proj_lora"
+            if f"{lora_prefix}.A" in state_dict and f"{lora_prefix}.B" in state_dict:
+                A = state_dict[f"{lora_prefix}.A"].detach().float()
+                B = state_dict[f"{lora_prefix}.B"].detach().float()
+                r_actual = int(A.shape[0])
+                scale = float(lora_alpha) / float(r_actual) if r_actual > 0 else scaling
+                dW = (B @ A) * scale
+                pairs.append((lora_prefix, orig_w.detach().float(), dW))
 
     return sorted(pairs, key=lambda item: item[0])
 

@@ -1,18 +1,20 @@
-"""SICA model (`CLIP_LORA_PURE`) faithfully reproducing arXiv:2602.06676.
+"""SICA model (`CLIP_LORA_PURE`) faithfully reproducing arXiv:2602.06676
+and extending it with Plan A State-Looped LoRA (`lora_type='loop'`).
 
 Key design (Section 4.2 & Appendix E.1):
   - Frozen CLIP ViT-L/14 visual backbone (W_0) providing the semantic reference manifold.
-  - Low-rank adaptation (LoRA, default r=8, alpha=16) injected into ALL visual
-    self-attention linear layers (packed QKV `in_proj_weight` + `out_proj.weight`).
+  - Low-rank adaptation (default r=8, alpha=16) injected into ALL visual self-attention
+    linear layers (packed QKV `in_proj` + `out_proj`).
+  - `lora_type='standard'`: exact paper/ForensicHub `LoRAParametrization`.
+  - `lora_type='loop'` (Plan A): T-step recurrent bottleneck refinement inside each
+    LoRA branch while keeping W_0 strictly frozen and non-looped.
   - Linear binary classification head `fc: R^D -> R^1` trained with BCEWithLogitsLoss.
-  - Also supports `tune_mode` in {'lora', 'fft', 'lp'} and ablation backbones
-    (CLIP RN50, DINOv2 ViT-L/14, SigLIP ViT-L/16, ImageNet ResNet-50) for Table 4.
 """
 
 from __future__ import annotations
 
 import contextlib
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -20,7 +22,14 @@ import torch.nn.functional as F
 from torch.nn.utils import parametrize
 
 from .clip_backbone import CLIP_MODEL_FILENAMES, load_clip_backbone
-from .lora import LoRAParametrization, make_qkv_row_mask, parse_qkv_spec
+from .lora import (
+    LoopedLoRABranch,
+    LoopedLoRALinear,
+    LoopedLoRAMultiheadAttention,
+    LoRAParametrization,
+    make_qkv_row_mask,
+    parse_qkv_spec,
+)
 
 CHANNELS: Dict[str, int] = {
     "RN50": 1024,
@@ -41,7 +50,7 @@ def _set_requires_grad(module: nn.Module, flag: bool) -> None:
 
 
 class CLIP_LORA_PURE(nn.Module):
-    """Exact SICA model architecture compatible with official `CLIP_LORA_PURE` checkpoints."""
+    """SICA model supporting both standard LoRA (exact official parity) and Plan A State-Looped LoRA."""
 
     def __init__(
         self,
@@ -51,6 +60,12 @@ class CLIP_LORA_PURE(nn.Module):
         lora_alpha: float = 16.0,
         lora_qkv: str = "qkv",
         lora_apply_out_proj: bool = True,
+        lora_type: str = "standard",  # standard | loop
+        loop_steps: int = 3,
+        loop_init_gamma: float = 0.1,
+        loop_activation: str = "gelu",
+        loop_input_injection: bool = True,
+        loop_use_norm: bool = True,
         tune_mode: str = "lora",
         clip_weight_path: Optional[str] = None,
         clip_cache_dir: Optional[str] = None,
@@ -95,10 +110,22 @@ class CLIP_LORA_PURE(nn.Module):
         self.lora_qkv_str = lora_qkv
         self.lora_qkv_set = parse_qkv_spec(lora_qkv)
 
-        self._lora_params: List[LoRAParametrization] = []
-        self._lora_records: List[Tuple[str, nn.Module, str, LoRAParametrization]] = []
+        self.lora_type = lora_type.lower().strip()
+        if self.lora_type not in {"standard", "loop"}:
+            raise ValueError(f"Unknown lora_type={lora_type!r}; expected 'standard' or 'loop'.")
+        self.loop_steps = int(loop_steps)
+        self.loop_init_gamma = float(loop_init_gamma)
+        self.loop_activation = str(loop_activation)
+        self.loop_input_injection = bool(loop_input_injection)
+        self.loop_use_norm = bool(loop_use_norm)
+
+        self._lora_params: List[Union[LoRAParametrization, LoopedLoRABranch]] = []
+        self._lora_records: List[Tuple[str, nn.Module, str, Union[LoRAParametrization, LoopedLoRABranch]]] = []
         if tune_mode.lower().strip() == "lora" or self.lora_r > 0:
-            self._inject_lora_into_visual_attention()
+            if self.lora_type == "standard":
+                self._inject_standard_lora_into_visual_attention()
+            else:
+                self._inject_looped_lora_into_visual_attention()
 
         self.tune_mode: str = ""
         self.set_tune_mode(tune_mode)
@@ -112,7 +139,26 @@ class CLIP_LORA_PURE(nn.Module):
             return self.model.blocks
         return None
 
-    def _inject_lora_into_visual_attention(self) -> None:
+    def _make_loop_branch(
+        self,
+        out_features: int,
+        in_features: int,
+        row_mask: Optional[torch.Tensor],
+    ) -> LoopedLoRABranch:
+        return LoopedLoRABranch(
+            out_features=out_features,
+            in_features=in_features,
+            r=self.lora_r,
+            alpha=self.lora_alpha,
+            loop_steps=self.loop_steps,
+            loop_init_gamma=self.loop_init_gamma,
+            loop_activation=self.loop_activation,
+            loop_input_injection=self.loop_input_injection,
+            loop_use_norm=self.loop_use_norm,
+            row_mask=row_mask,
+        )
+
+    def _inject_standard_lora_into_visual_attention(self) -> None:
         blocks = self._find_transformer_blocks()
         if blocks is None:
             return
@@ -123,7 +169,6 @@ class CLIP_LORA_PURE(nn.Module):
             if attn_layer is None:
                 continue
 
-            # Branch 1: OpenAI CLIP style (nn.MultiheadAttention)
             if isinstance(attn_layer, nn.MultiheadAttention):
                 if hasattr(attn_layer, "in_proj_weight") and attn_layer.in_proj_weight is not None:
                     out_features, in_features = attn_layer.in_proj_weight.shape
@@ -160,7 +205,6 @@ class CLIP_LORA_PURE(nn.Module):
                         (f"block{layer_id:02d}.out_proj.weight", target_out, "weight", lp_out)
                     )
 
-            # Branch 2: timm ViT style (qkv + proj Linear layers)
             elif hasattr(attn_layer, "qkv") and isinstance(attn_layer.qkv, nn.Linear):
                 target_linear = attn_layer.qkv
                 row_mask = make_qkv_row_mask(target_linear.out_features, self.lora_qkv_set)
@@ -196,9 +240,78 @@ class CLIP_LORA_PURE(nn.Module):
                         (f"block{layer_id:02d}.proj.weight", target_proj, "weight", lp_proj)
                     )
 
+    def _inject_looped_lora_into_visual_attention(self) -> None:
+        """Inject Plan A State-Looped LoRA into every visual attention QKV and out_proj."""
+        blocks = self._find_transformer_blocks()
+        if blocks is None:
+            return
+
+        for li, blk in enumerate(blocks):
+            layer_id = li + 1
+            attn_layer = getattr(blk, "attn", None)
+            if attn_layer is None:
+                continue
+
+            if isinstance(attn_layer, nn.MultiheadAttention):
+                in_lora = None
+                out_lora = None
+                if hasattr(attn_layer, "in_proj_weight") and attn_layer.in_proj_weight is not None:
+                    out_f, in_f = attn_layer.in_proj_weight.shape
+                    row_mask = make_qkv_row_mask(out_f, self.lora_qkv_set)
+                    in_lora = self._make_loop_branch(out_f, in_f, row_mask)
+                    in_lora.layer_id = layer_id
+                    in_lora.lora_name = "in_proj_weight"
+                    self._lora_params.append(in_lora)
+                    self._lora_records.append(
+                        (f"block{layer_id:02d}.in_proj_weight", attn_layer, "in_proj_weight", in_lora)
+                    )
+
+                if self.lora_apply_out_proj and hasattr(attn_layer, "out_proj"):
+                    target_out = attn_layer.out_proj
+                    out_lora = self._make_loop_branch(target_out.out_features, target_out.in_features, None)
+                    out_lora.layer_id = layer_id
+                    out_lora.lora_name = "out_proj.weight"
+                    self._lora_params.append(out_lora)
+                    self._lora_records.append(
+                        (f"block{layer_id:02d}.out_proj.weight", target_out, "weight", out_lora)
+                    )
+
+                blk.attn = LoopedLoRAMultiheadAttention(
+                    base_attn=attn_layer,
+                    in_proj_lora=in_lora,
+                    out_proj_lora=out_lora,
+                )
+
+            elif hasattr(attn_layer, "qkv") and isinstance(attn_layer.qkv, nn.Linear):
+                target_linear = attn_layer.qkv
+                row_mask = make_qkv_row_mask(target_linear.out_features, self.lora_qkv_set)
+                qkv_lora = self._make_loop_branch(target_linear.out_features, target_linear.in_features, row_mask)
+                qkv_lora.layer_id = layer_id
+                qkv_lora.lora_name = "qkv.weight"
+                attn_layer.qkv = LoopedLoRALinear(target_linear, qkv_lora)
+                self._lora_params.append(qkv_lora)
+                self._lora_records.append(
+                    (f"block{layer_id:02d}.qkv.weight", target_linear, "weight", qkv_lora)
+                )
+
+                if self.lora_apply_out_proj and hasattr(attn_layer, "proj") and isinstance(attn_layer.proj, nn.Linear):
+                    target_proj = attn_layer.proj
+                    proj_lora = self._make_loop_branch(target_proj.out_features, target_proj.in_features, None)
+                    proj_lora.layer_id = layer_id
+                    proj_lora.lora_name = "proj.weight"
+                    attn_layer.proj = LoopedLoRALinear(target_proj, proj_lora)
+                    self._lora_params.append(proj_lora)
+                    self._lora_records.append(
+                        (f"block{layer_id:02d}.proj.weight", target_proj, "weight", proj_lora)
+                    )
+
     def _set_lora_forward_enabled(self, enabled: bool) -> None:
         for lp in self._lora_params:
             lp.enabled = bool(enabled)
+
+    def _set_lora_trainable(self, flag: bool) -> None:
+        for lp in self._lora_params:
+            _set_requires_grad(lp, flag)
 
     @contextlib.contextmanager
     def lora_disabled(self):
@@ -229,9 +342,7 @@ class CLIP_LORA_PURE(nn.Module):
         if mode == "lp":
             _set_requires_grad(self.model, False)
             self._set_lora_forward_enabled(False)
-            for lp in self._lora_params:
-                lp.A.requires_grad_(False)
-                lp.B.requires_grad_(False)
+            self._set_lora_trainable(False)
 
         elif mode == "lora":
             _set_requires_grad(self.model, False)
@@ -240,33 +351,30 @@ class CLIP_LORA_PURE(nn.Module):
                 raise ValueError(
                     f"tune_mode='lora' but no LoRA modules were injected into backbone {self.backbone_name!r}."
                 )
-            for lp in self._lora_params:
-                lp.A.requires_grad_(True)
-                lp.B.requires_grad_(True)
+            self._set_lora_trainable(True)
 
         elif mode == "fft":
-            # Freeze everything first, then unfreeze ONLY the visual encoder (avoids unused text params in DDP)
             _set_requires_grad(self.model, False)
             if hasattr(self.model, "visual"):
                 _set_requires_grad(self.model.visual, True)
             else:
                 _set_requires_grad(self.model, True)
             self._set_lora_forward_enabled(False)
-            for lp in self._lora_params:
-                lp.A.requires_grad_(False)
-                lp.B.requires_grad_(False)
+            self._set_lora_trainable(False)
 
         _set_requires_grad(self.fc, True)
 
     def iter_attention_weights(self):
-        """Yield (tag, W0_original, delta_W) for every visual attention linear layer.
-
-        Used by Section 4.3 SVD spectral analysis.
-        """
+        """Yield (tag, W0_original, delta_W) for every visual attention linear layer."""
         for tag, mod, attr, lp in self._lora_records:
-            orig_param = getattr(mod.parametrizations, attr).original
-            W0 = orig_param.detach().float()
-            dW = lp.delta_weight().detach().float()
+            if isinstance(lp, LoRAParametrization):
+                orig_param = getattr(mod.parametrizations, attr).original
+                W0 = orig_param.detach().float()
+                dW = lp.delta_weight().detach().float()
+            else:
+                orig_param = getattr(mod, attr)
+                W0 = orig_param.detach().float()
+                dW = lp.linear_delta_weight().detach().float()
             yield tag, W0, dW
 
     def extract_features(self, image: torch.Tensor) -> torch.Tensor:
@@ -279,7 +387,7 @@ class CLIP_LORA_PURE(nn.Module):
             return feat
         return self.model.encode_image(image)
 
-    def parameter_summary(self) -> Dict[str, int]:
+    def parameter_summary(self) -> Dict[str, Any]:
         total = sum(p.numel() for p in self.parameters())
         trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
         return {
@@ -287,6 +395,8 @@ class CLIP_LORA_PURE(nn.Module):
             "trainable": int(trainable),
             "frozen": int(total - trainable),
             "num_lora_modules": len(self._lora_params),
+            "lora_type": self.lora_type,
+            "loop_steps": self.loop_steps if self.lora_type == "loop" else 0,
         }
 
     def forward(

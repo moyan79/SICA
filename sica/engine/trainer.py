@@ -47,6 +47,12 @@ class TrainConfig:
     lora_alpha: float = 16.0
     lora_qkv: str = "qkv"
     lora_apply_out_proj: bool = True
+    lora_type: str = "standard"  # standard | loop
+    loop_steps: int = 3
+    loop_init_gamma: float = 0.1
+    loop_activation: str = "gelu"
+    loop_input_injection: bool = True
+    loop_use_norm: bool = True
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -239,7 +245,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
 
     eff_batch = cfg.batch_size * world_size * cfg.accum_iter
     _log(
-        f"Starting SICA training | mode={cfg.tune_mode} backbone={cfg.model_name} "
+        f"Starting SICA training | mode={cfg.tune_mode} lora_type={cfg.lora_type}"
+        f"(T={cfg.loop_steps if cfg.lora_type == 'loop' else 0}) backbone={cfg.model_name} "
         f"r={cfg.lora_r} alpha={cfg.lora_alpha} domain_mode={cfg.domain_mode}({cfg.target_domain or 'all'})",
         log_file,
         is_main,
@@ -345,6 +352,12 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         lora_alpha=cfg.lora_alpha,
         lora_qkv=cfg.lora_qkv,
         lora_apply_out_proj=cfg.lora_apply_out_proj,
+        lora_type=cfg.lora_type,
+        loop_steps=cfg.loop_steps,
+        loop_init_gamma=cfg.loop_init_gamma,
+        loop_activation=cfg.loop_activation,
+        loop_input_injection=cfg.loop_input_injection,
+        loop_use_norm=cfg.loop_use_norm,
         tune_mode=cfg.tune_mode,
         clip_weight_path=cfg.clip_weight_path or None,
         clip_cache_dir=cfg.clip_cache_dir or None,

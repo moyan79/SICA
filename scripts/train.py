@@ -36,6 +36,12 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--lora-alpha", type=float, default=None)
     p.add_argument("--lora-qkv", type=str, default=None)
     p.add_argument("--no-out-proj-lora", action="store_true", default=False)
+    p.add_argument("--lora-type", type=str, choices=["standard", "loop"], default=None)
+    p.add_argument("--loop-steps", type=int, default=None)
+    p.add_argument("--loop-init-gamma", type=float, default=None)
+    p.add_argument("--loop-activation", type=str, choices=["gelu", "silu", "relu", "tanh"], default=None)
+    p.add_argument("--no-loop-input-injection", action="store_true", default=False)
+    p.add_argument("--no-loop-norm", action="store_true", default=False)
     p.add_argument("--tune-mode", type=str, choices=["lora", "fft", "lp"], default=None)
     p.add_argument("--clip-weight-path", type=str, default=None)
     p.add_argument("--clip-cache-dir", type=str, default=None)
@@ -108,6 +114,10 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         "lora_r": args.lora_r,
         "lora_alpha": args.lora_alpha,
         "lora_qkv": args.lora_qkv,
+        "lora_type": args.lora_type,
+        "loop_steps": args.loop_steps,
+        "loop_init_gamma": args.loop_init_gamma,
+        "loop_activation": args.loop_activation,
         "tune_mode": args.tune_mode,
         "clip_weight_path": args.clip_weight_path,
         "clip_cache_dir": args.clip_cache_dir,
@@ -144,6 +154,10 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
 
     if args.no_out_proj_lora:
         merged["lora_apply_out_proj"] = False
+    if args.no_loop_input_injection:
+        merged["loop_input_injection"] = False
+    if args.no_loop_norm:
+        merged["loop_use_norm"] = False
     if args.no_pretrained:
         merged["pretrained"] = False
     if args.no_amp:

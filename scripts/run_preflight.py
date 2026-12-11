@@ -25,6 +25,10 @@ def main() -> None:
     p.add_argument("--model-name", default="ViT-L/14")
     p.add_argument("--lora-r", type=int, default=8)
     p.add_argument("--lora-alpha", type=float, default=16.0)
+    p.add_argument("--lora-type", default="standard", choices=["standard", "loop"])
+    p.add_argument("--loop-steps", type=int, default=3)
+    p.add_argument("--loop-init-gamma", type=float, default=0.1)
+    p.add_argument("--loop-activation", default="gelu", choices=["gelu", "silu", "relu", "tanh"])
     p.add_argument("--tune-mode", default="lora", choices=["lora", "fft", "lp"])
     p.add_argument("--batch-size", type=int, default=24)
     p.add_argument("--image-size", type=int, default=224)
@@ -45,6 +49,10 @@ def main() -> None:
         lora_alpha=args.lora_alpha,
         lora_qkv="qkv",
         lora_apply_out_proj=True,
+        lora_type=args.lora_type,
+        loop_steps=args.loop_steps,
+        loop_init_gamma=args.loop_init_gamma,
+        loop_activation=args.loop_activation,
         tune_mode=args.tune_mode,
         clip_weight_path=args.clip_weight_path or None,
         clip_cache_dir=args.clip_cache_dir or None,
@@ -93,6 +101,8 @@ def main() -> None:
         "device": str(device),
         "model_name": args.model_name,
         "tune_mode": args.tune_mode,
+        "lora_type": args.lora_type,
+        "loop_steps": args.loop_steps if args.lora_type == "loop" else 0,
         "lora_r": args.lora_r,
         "lora_alpha": args.lora_alpha,
         "batch_size": args.batch_size,

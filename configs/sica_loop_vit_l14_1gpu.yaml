@@ -1,0 +1,46 @@
+# SICA Plan A: State-Looped LoRA Single-GPU Equivalent (1 x 24 x 4 accum = 96 global batch)
+
+model_name: ViT-L/14
+num_classes: 1
+lora_r: 8
+lora_alpha: 16.0
+lora_qkv: qkv
+lora_apply_out_proj: true
+lora_type: loop
+loop_steps: 3
+loop_init_gamma: 0.1
+loop_activation: gelu
+loop_input_injection: true
+loop_use_norm: true
+tune_mode: lora
+pretrained: true
+
+train_manifest: ${TRAIN_MANIFEST}
+val_manifest: ${VAL_MANIFEST}
+path_prefix_from: ${PATH_PREFIX_FROM}
+path_prefix_to: ${PATH_PREFIX_TO}
+image_size: 224
+norm_type: clip
+domain_mode: unified
+target_domain: ""
+
+epochs: 10
+batch_size: 24
+val_batch_size: 64
+accum_iter: 4
+lr: 1.0e-4
+min_lr: 1.0e-5
+warmup_epochs: 0.0
+weight_decay: 0.05
+betas: [0.9, 0.999]
+max_grad_norm: 0.0
+
+output_dir: ./outputs/sica_loop_vit_l14_r8_t3_1gpu
+seed: 42
+num_workers: 4
+use_amp: true
+val_every: 1
+log_interval: 50
+save_all_epochs: false
+save_epoch0: false
+select_metric: AUC
