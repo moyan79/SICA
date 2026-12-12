@@ -32,6 +32,7 @@ from .lora import (
     make_qkv_row_mask,
     parse_qkv_spec,
 )
+from .molr import MoLRBranch, MoLRLinear, MoLRMultiheadAttention, MoLRRoutingState
 
 CHANNELS: Dict[str, int] = {
     "RN50": 1024,
@@ -75,6 +76,8 @@ class CLIP_LORA_PURE(nn.Module):
         clip_cache_dir: Optional[str] = None,
         pretrained: bool = True,
         image_size: int = 224,
+        molr_max_steps: int = 2,
+        molr_threshold_lr: float = 1e-3,
     ):
         super().__init__()
         self.backbone_name = name
@@ -115,9 +118,9 @@ class CLIP_LORA_PURE(nn.Module):
         self.lora_qkv_set = parse_qkv_spec(lora_qkv)
 
         self.lora_type = lora_type.lower().strip()
-        if self.lora_type not in {"standard", "loop", "gated_loop", "layer_loop"}:
+        if self.lora_type not in {"standard", "loop", "gated_loop", "layer_loop", "molr"}:
             raise ValueError(
-                f"Unknown lora_type={lora_type!r}; expected 'standard', 'loop', 'gated_loop', or 'layer_loop'."
+                f"Unknown lora_type={lora_type!r}; expected standard|loop|gated_loop|layer_loop|molr."
             )
         self.loop_steps = int(loop_steps)
         self.loop_init_gamma = float(loop_init_gamma)
@@ -126,17 +129,26 @@ class CLIP_LORA_PURE(nn.Module):
         self.loop_use_norm = bool(loop_use_norm)
         self.loop_groups = int(loop_groups)
         self.loop_layer_scale = bool(loop_layer_scale)
+        self.molr_max_steps = int(molr_max_steps)
+        self.molr_threshold_lr = float(molr_threshold_lr)
+        self.molr_routing = (
+            MoLRRoutingState(self.molr_max_steps, self.molr_threshold_lr)
+            if self.lora_type == "molr"
+            else None
+        )
 
         self.shared_lora_bases = nn.ModuleDict()
-        self._lora_params: List[Union[LoRAParametrization, LayerLoopedLoRAParametrization, LoopedLoRABranch]] = []
+        self._lora_params: List[Union[LoRAParametrization, LayerLoopedLoRAParametrization, LoopedLoRABranch, MoLRBranch]] = []
         self._lora_records: List[
-            Tuple[str, nn.Module, str, Union[LoRAParametrization, LayerLoopedLoRAParametrization, LoopedLoRABranch]]
+            Tuple[str, nn.Module, str, Union[LoRAParametrization, LayerLoopedLoRAParametrization, LoopedLoRABranch, MoLRBranch]]
         ] = []
         if tune_mode.lower().strip() == "lora" or self.lora_r > 0:
             if self.lora_type == "standard":
                 self._inject_standard_lora_into_visual_attention()
             elif self.lora_type == "layer_loop":
                 self._inject_layer_loop_lora_into_visual_attention()
+            elif self.lora_type == "molr":
+                self._inject_molr_into_visual_attention()
             else:
                 self._inject_looped_lora_into_visual_attention()
 
@@ -406,6 +418,86 @@ class CLIP_LORA_PURE(nn.Module):
                         (f"block{layer_id:02d}.proj.weight", target_proj, "weight", proj_lora)
                     )
 
+    def _inject_molr_into_visual_attention(self) -> None:
+        """Add independent MoLR branches to visual attention projections."""
+        blocks = self._find_transformer_blocks()
+        if blocks is None:
+            raise ValueError(f"MoLR requires a transformer backbone, got {self.backbone_name!r}.")
+
+        targets = []
+        for index, block in enumerate(blocks):
+            attn = getattr(block, "attn", None)
+            if isinstance(attn, nn.MultiheadAttention):
+                targets.append((index + 1, block, attn))
+            elif hasattr(attn, "qkv") and isinstance(attn.qkv, nn.Linear):
+                targets.append((index + 1, block, attn))
+            else:
+                raise ValueError(f"Unsupported MoLR attention in visual block {index + 1}.")
+
+        num_routes = len(targets) * (2 if self.lora_apply_out_proj else 1)
+        self.molr_routing.configure_routes(num_routes)
+
+        def make_branch(layer_id, out_features, in_features, row_mask, module, attr, name):
+            branch = MoLRBranch(
+                out_features=out_features,
+                in_features=in_features,
+                routing_state=self.molr_routing,
+                route_index=len(self._lora_params),
+                r=self.lora_r,
+                alpha=self.lora_alpha,
+                row_mask=row_mask,
+            )
+            branch.layer_id = layer_id
+            branch.lora_name = name
+            self._lora_params.append(branch)
+            self._lora_records.append((f"block{layer_id:02d}.{name}", module, attr, branch))
+            return branch
+
+        for layer_id, block, attn in targets:
+            if isinstance(attn, nn.MultiheadAttention):
+                out_features, in_features = attn.in_proj_weight.shape
+                in_branch = make_branch(
+                    layer_id, out_features, in_features,
+                    make_qkv_row_mask(out_features, self.lora_qkv_set),
+                    attn, "in_proj_weight", "in_proj_weight",
+                )
+                out_branch = None
+                if self.lora_apply_out_proj:
+                    projection = attn.out_proj
+                    out_branch = make_branch(
+                        layer_id, projection.out_features, projection.in_features,
+                        None, projection, "weight", "out_proj.weight",
+                    )
+                block.attn = MoLRMultiheadAttention(attn, in_branch, out_branch)
+            else:
+                projection = attn.qkv
+                branch = make_branch(
+                    layer_id, projection.out_features, projection.in_features,
+                    make_qkv_row_mask(projection.out_features, self.lora_qkv_set),
+                    projection, "weight", "qkv.weight",
+                )
+                attn.qkv = MoLRLinear(projection, branch)
+                if self.lora_apply_out_proj:
+                    projection = attn.proj
+                    branch = make_branch(
+                        layer_id, projection.out_features, projection.in_features,
+                        None, projection, "weight", "proj.weight",
+                    )
+                    attn.proj = MoLRLinear(projection, branch)
+
+    def update_molr_thresholds(self, distributed: bool = False) -> Optional[Dict[str, Any]]:
+        if self.molr_routing is None or self.tune_mode != "lora" or not self.training:
+            return None
+        return self.molr_routing.update_thresholds(distributed=distributed)
+
+    def set_molr_inference_steps(self, steps: int) -> None:
+        if self.lora_type != "molr":
+            raise ValueError("MoLR inference steps require lora_type='molr'.")
+        if steps < 0 or steps > self.molr_max_steps:
+            raise ValueError(f"MoLR inference steps must be in [0, {self.molr_max_steps}], got {steps}.")
+        for branch in self._lora_params:
+            branch.inference_steps = int(steps)
+
     def _set_lora_forward_enabled(self, enabled: bool) -> None:
         for lp in self._lora_params:
             lp.enabled = bool(enabled)
@@ -501,6 +593,7 @@ class CLIP_LORA_PURE(nn.Module):
             "lora_type": self.lora_type,
             "loop_steps": self.loop_steps if self.lora_type in {"loop", "gated_loop"} else 0,
             "loop_groups": self.loop_groups if self.lora_type == "layer_loop" else 0,
+            "molr_max_steps": self.molr_max_steps if self.lora_type == "molr" else 0,
         }
 
     def forward(

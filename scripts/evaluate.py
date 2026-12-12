@@ -49,6 +49,7 @@ def load_model_from_checkpoint(
     device: torch.device,
     lora_type: str = "",
     loop_steps: int = None,
+    molr_inference_steps: int = None,
 ) -> CLIP_LORA_PURE:
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     cfg = ckpt.get("config", {}) if isinstance(ckpt, dict) else {}
@@ -84,6 +85,8 @@ def load_model_from_checkpoint(
         loop_use_norm=loop_norm_val,
         loop_groups=loop_groups_val,
         loop_layer_scale=loop_layer_scale_val,
+        molr_max_steps=int(cfg.get("molr_max_steps", 2)),
+        molr_threshold_lr=float(cfg.get("molr_threshold_lr", 1e-3)),
         tune_mode=mode_val,
         clip_weight_path=clip_weight_path or None,
         clip_cache_dir=clip_cache_dir or None,
@@ -97,12 +100,14 @@ def load_model_from_checkpoint(
     else:
         state_dict = ckpt
 
-    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    missing, unexpected = model.load_state_dict(state_dict, strict=(lora_type_val == "molr"))
     if missing:
         print(f"[eval] WARNING missing keys ({len(missing)}): {missing[:5]}", flush=True)
     if unexpected:
         print(f"[eval] WARNING unexpected keys ({len(unexpected)}): {unexpected[:5]}", flush=True)
 
+    if molr_inference_steps is not None:
+        model.set_molr_inference_steps(molr_inference_steps)
     return model.to(device).eval()
 
 
@@ -144,6 +149,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lora-qkv", default="")
     p.add_argument("--lora-type", default="")
     p.add_argument("--loop-steps", type=int, default=None)
+    p.add_argument("--molr-inference-steps", type=int, default=None, help="MoLR evaluation depth in [0, trained maximum].")
     p.add_argument("--tune-mode", default="")
     p.add_argument("--clip-weight-path", default=os.environ.get("CLIP_WEIGHT_PATH", ""))
     p.add_argument("--clip-cache-dir", default=os.environ.get("CLIP_CACHE_DIR", ""))
@@ -187,6 +193,7 @@ def main() -> None:
         tune_mode=args.tune_mode,
         lora_type=args.lora_type,
         loop_steps=args.loop_steps,
+        molr_inference_steps=args.molr_inference_steps,
         clip_weight_path=args.clip_weight_path,
         clip_cache_dir=args.clip_cache_dir,
         pretrained=not args.no_pretrained,

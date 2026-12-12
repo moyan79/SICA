@@ -19,6 +19,7 @@ Supports extracting (W_0, ΔW) directly from:
 
 from __future__ import annotations
 
+import warnings
 from collections import defaultdict
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -102,6 +103,13 @@ def extract_attention_deltas_from_sica_state(
     lora_r: int = 8,
 ) -> List[Tuple[str, torch.Tensor, torch.Tensor]]:
     """Extract (layer_tag, W0, dW_sica) pairs from a saved `CLIP_LORA_PURE` state_dict."""
+    if any(key.endswith(".router_weight") for key in state_dict):
+        warnings.warn(
+            "MoLR spectral analysis uses only the depth-zero (alpha/r) * B @ A component. "
+            "The routed adapter has an input-dependent update.",
+            UserWarning,
+            stacklevel=2,
+        )
     scaling = float(lora_alpha) / float(lora_r)
     pairs: List[Tuple[str, torch.Tensor, torch.Tensor]] = []
 
@@ -130,6 +138,8 @@ def extract_attention_deltas_from_sica_state(
         if key.endswith(".base_attn.in_proj_weight"):
             prefix = key[: -len(".base_attn.in_proj_weight")]
             lora_prefix = f"{prefix}.in_proj_lora"
+            if f"{prefix}.in_proj_molr.A" in state_dict:
+                lora_prefix = f"{prefix}.in_proj_molr"
             if f"{lora_prefix}.A" in state_dict and f"{lora_prefix}.B" in state_dict:
                 A = state_dict[f"{lora_prefix}.A"].detach().float()
                 B = state_dict[f"{lora_prefix}.B"].detach().float()
@@ -142,6 +152,8 @@ def extract_attention_deltas_from_sica_state(
         elif key.endswith(".base_attn.out_proj.weight"):
             prefix = key[: -len(".base_attn.out_proj.weight")]
             lora_prefix = f"{prefix}.out_proj_lora"
+            if f"{prefix}.out_proj_molr.A" in state_dict:
+                lora_prefix = f"{prefix}.out_proj_molr"
             if f"{lora_prefix}.A" in state_dict and f"{lora_prefix}.B" in state_dict:
                 A = state_dict[f"{lora_prefix}.A"].detach().float()
                 B = state_dict[f"{lora_prefix}.B"].detach().float()
@@ -149,6 +161,19 @@ def extract_attention_deltas_from_sica_state(
                 scale = float(lora_alpha) / float(r_actual) if r_actual > 0 else scaling
                 dW = (B @ A) * scale
                 pairs.append((lora_prefix, orig_w.detach().float(), dW))
+
+        # timm attention uses independent linear wrappers for QKV and output projections.
+        elif key.endswith(".base.weight"):
+            prefix = key[: -len(".base.weight")]
+            molr_prefix = f"{prefix}.molr"
+            if f"{molr_prefix}.A" in state_dict and f"{molr_prefix}.B" in state_dict:
+                A = state_dict[f"{molr_prefix}.A"].detach().float()
+                B = state_dict[f"{molr_prefix}.B"].detach().float()
+                dW = (B @ A) * (float(lora_alpha) / A.shape[0])
+                mask_key = f"{molr_prefix}.row_mask"
+                if mask_key in state_dict:
+                    dW = dW * state_dict[mask_key].detach().float().view(-1, 1)
+                pairs.append((molr_prefix, orig_w.detach().float(), dW))
 
     return sorted(pairs, key=lambda item: item[0])
 

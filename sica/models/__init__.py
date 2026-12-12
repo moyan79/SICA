@@ -8,6 +8,7 @@ from .lora import (
     parse_qkv_spec,
 )
 from .sica_model import CLIP_LORA_PURE, SICAModel, CHANNELS
+from .molr import MoLRBranch, MoLRRoutingState
 
 __all__ = [
     "LoRAParametrization",
@@ -20,4 +21,6 @@ __all__ = [
     "CLIP_LORA_PURE",
     "SICAModel",
     "CHANNELS",
+    "MoLRBranch",
+    "MoLRRoutingState",
 ]

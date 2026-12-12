@@ -47,11 +47,13 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
     lora_a_keys = [
         k for k in sd
         if k.endswith(".0.A") or k.endswith("_lora.A") or k.endswith(".lora.A")
+        or k.endswith("_molr.A") or k.endswith(".molr.A")
         or (k.startswith("shared_lora_bases.") and k.endswith(".A"))
     ]
     lora_b_keys = [
         k for k in sd
         if k.endswith(".0.B") or k.endswith("_lora.B") or k.endswith(".lora.B")
+        or k.endswith("_molr.B") or k.endswith(".molr.B")
         or (k.startswith("shared_lora_bases.") and k.endswith(".B"))
     ]
     loop_extra_keys = [
@@ -60,6 +62,7 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
             or ".gate_proj." in k or k.endswith(".gate_bias")
             or k.endswith(".layer_scale"))
     ]
+    molr_keys = [k for k in sd if k.endswith(".latent_weight") or k.endswith(".router_weight")]
     fc_keys = [k for k in sd if k.startswith("fc.")]
 
     total_numel = 0
@@ -72,6 +75,7 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
 
     lora_numel = sum(int(sd[k].numel()) for k in lora_a_keys + lora_b_keys)
     loop_extra_numel = sum(int(sd[k].numel()) for k in loop_extra_keys if isinstance(sd[k], torch.Tensor))
+    molr_numel = sum(int(sd[k].numel()) for k in molr_keys)
     fc_numel = sum(int(sd[k].numel()) for k in fc_keys if isinstance(sd[k], torch.Tensor))
 
     return {
@@ -87,8 +91,9 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
         "num_lora_B": len(lora_b_keys),
         "lora_elements": lora_numel,
         "loop_extra_elements": loop_extra_numel,
+        "molr_extra_elements": molr_numel,
         "fc_elements": fc_numel,
-        "trainable_lora_plus_fc_elements": lora_numel + loop_extra_numel + fc_numel,
+        "trainable_lora_plus_fc_elements": lora_numel + loop_extra_numel + molr_numel + fc_numel,
         "non_finite_keys": non_finite_keys,
         "passed": (len(non_finite_keys) == 0 and len(fc_keys) >= 2),
     }

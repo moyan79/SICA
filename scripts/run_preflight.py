@@ -25,7 +25,9 @@ def main() -> None:
     p.add_argument("--model-name", default="ViT-L/14")
     p.add_argument("--lora-r", type=int, default=8)
     p.add_argument("--lora-alpha", type=float, default=16.0)
-    p.add_argument("--lora-type", default="standard", choices=["standard", "loop", "gated_loop", "layer_loop"])
+    p.add_argument("--lora-type", default="standard", choices=["standard", "loop", "gated_loop", "layer_loop", "molr"])
+    p.add_argument("--molr-max-steps", type=int, default=2)
+    p.add_argument("--molr-threshold-lr", type=float, default=1e-3)
     p.add_argument("--loop-steps", type=int, default=3)
     p.add_argument("--loop-init-gamma", type=float, default=0.1)
     p.add_argument("--loop-activation", default="gelu", choices=["gelu", "silu", "relu", "tanh"])
@@ -52,6 +54,8 @@ def main() -> None:
         lora_qkv="qkv",
         lora_apply_out_proj=True,
         lora_type=args.lora_type,
+        molr_max_steps=args.molr_max_steps,
+        molr_threshold_lr=args.molr_threshold_lr,
         loop_steps=args.loop_steps,
         loop_init_gamma=args.loop_init_gamma,
         loop_activation=args.loop_activation,
@@ -80,6 +84,7 @@ def main() -> None:
         loss = out["backward_loss"]
 
     loss.backward()
+    routing_summary = model.update_molr_thresholds()
 
     # Audit gradient flow: every trainable param should receive a finite grad; no frozen param may have grad
     grad_trainable_ok = 0
@@ -106,6 +111,8 @@ def main() -> None:
         "model_name": args.model_name,
         "tune_mode": args.tune_mode,
         "lora_type": args.lora_type,
+        "molr_max_steps": args.molr_max_steps if args.lora_type == "molr" else 0,
+        "molr_routing": routing_summary,
         "loop_steps": args.loop_steps if args.lora_type in {"loop", "gated_loop"} else 0,
         "loop_groups": args.loop_groups if args.lora_type == "layer_loop" else 0,
         "lora_r": args.lora_r,

@@ -55,6 +55,8 @@ class TrainConfig:
     loop_use_norm: bool = True
     loop_groups: int = 4
     loop_layer_scale: bool = True
+    molr_max_steps: int = 2
+    molr_threshold_lr: float = 1e-3
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -249,6 +251,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
     _log(
         f"Starting SICA training | mode={cfg.tune_mode} lora_type={cfg.lora_type}"
         f"(T={cfg.loop_steps if cfg.lora_type in {'loop', 'gated_loop'} else 0},"
+        f"MoLR_T={cfg.molr_max_steps if cfg.lora_type == 'molr' else 0},"
         f"G={cfg.loop_groups if cfg.lora_type == 'layer_loop' else 0}) backbone={cfg.model_name} "
         f"r={cfg.lora_r} alpha={cfg.lora_alpha} domain_mode={cfg.domain_mode}({cfg.target_domain or 'all'})",
         log_file,
@@ -363,6 +366,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         loop_use_norm=cfg.loop_use_norm,
         loop_groups=cfg.loop_groups,
         loop_layer_scale=cfg.loop_layer_scale,
+        molr_max_steps=cfg.molr_max_steps,
+        molr_threshold_lr=cfg.molr_threshold_lr,
         tune_mode=cfg.tune_mode,
         clip_weight_path=cfg.clip_weight_path or None,
         clip_cache_dir=cfg.clip_cache_dir or None,
@@ -440,6 +445,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
             loss_sum = 0.0
             n_steps = 0
             last_lr = cfg.lr
+            routing_summary = None
             total_iters = max(len(train_loader), 1)
 
             for it, batch in enumerate(train_loader):
@@ -486,12 +492,17 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                         torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm)
                     scaler.step(optimizer)
                     scaler.update()
+                    routing_summary = raw_model.update_molr_thresholds(distributed=is_distributed)
                     optimizer.zero_grad(set_to_none=True)
 
                 if cfg.log_interval > 0 and ((it + 1) % cfg.log_interval == 0 or (it + 1) == total_iters):
+                    routing_log = (
+                        f" molr_mean_depth={routing_summary['mean_depth']:.3f}"
+                        if routing_summary is not None else ""
+                    )
                     _log(
                         f"Epoch [{epoch + 1}/{cfg.epochs}] Iter [{it + 1}/{total_iters}] "
-                        f"loss={loss_val:.4f} avg_loss={loss_sum / n_steps:.4f} lr={last_lr:.2e}",
+                        f"loss={loss_val:.4f} avg_loss={loss_sum / n_steps:.4f} lr={last_lr:.2e}{routing_log}",
                         log_file,
                         is_main,
                     )
@@ -527,6 +538,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 "val_F1": val_metrics.get("F1"),
                 "epoch_time_s": round(ep_time, 2),
             }
+            if routing_summary is not None:
+                row["molr_routing"] = routing_summary
             history.append(row)
 
             if is_main:

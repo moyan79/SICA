@@ -6,6 +6,7 @@ import json
 import math
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -25,11 +26,47 @@ from sica.engine.lr_scheduler import compute_cosine_lr
 from sica.engine.trainer import TrainConfig, run_training
 from sica.models.clip_backbone import build_clip_model, load_clip_backbone
 from sica.models.sica_model import CLIP_LORA_PURE
+from sica.models.molr import MoLRBranch, MoLRRoutingState
 from scripts.evaluate import load_model_from_checkpoint
 from scripts.verify_checkpoint import verify_checkpoint
 
 
 class TestSICAModelAndLoRA(unittest.TestCase):
+    def test_molr_threshold_update_reduces_per_adapter_rank_counts(self):
+        routing = MoLRRoutingState(max_steps=2, threshold_lr=1e-3)
+        routing.configure_routes(2)
+        device = torch.device("cpu")
+
+        routing.record_step(0, 0, 4, torch.tensor(4), device)
+        routing.record_step(0, 1, 4, torch.tensor(2), device)
+        routing.record_final_depth(0, 2, device)
+        routing.record_step(1, 0, 4, torch.tensor(0), device)
+
+        remote_counts = torch.zeros_like(routing._routing_counts)
+        remote_depths = torch.zeros_like(routing._depth_counts)
+        remote_counts[0, 0] = torch.tensor([4.0, 0.0])
+        remote_depths[0, 0] = 4.0
+        remote_counts[1, 0] = torch.tensor([4.0, 4.0])
+        remote_counts[1, 1] = torch.tensor([4.0, 4.0])
+        remote_depths[1, 2] = 4.0
+
+        reduction_inputs = iter((remote_counts, remote_depths))
+
+        def add_remote_counts(value, op=None):
+            value.add_(next(reduction_inputs))
+
+        with patch("sica.models.molr.dist.all_reduce", side_effect=add_remote_counts):
+            summary = routing.update_thresholds(distributed=True)
+
+        self.assertTrue(torch.allclose(
+            routing.thresholds,
+            torch.tensor([[-1e-3, 0.0], [-1e-3, 1e-3]]),
+            atol=1e-8,
+        ))
+        self.assertAlmostEqual(summary["mean_depth"], 0.875, places=6)
+        self.assertEqual(summary["depth_fractions"], [0.5, 0.125, 0.375])
+        self.assertEqual(summary["continue_fractions"], [0.5, 0.75])
+
     def test_vit_l14_exact_parameter_counts(self):
         """Verify exact parameter count parity with official SICA CLIP_LORA_PURE (ViT-L/14, r=8)."""
         model = CLIP_LORA_PURE(
@@ -410,6 +447,143 @@ class TestSICAModelAndLoRA(unittest.TestCase):
             )
             with torch.no_grad():
                 self.assertTrue(torch.allclose(expected_logit, reloaded(x)["logit"], atol=1e-6))
+
+    def test_molr_token_routing_threshold_update_and_checkpoint_reload(self):
+        """Check token-wise stopping, threshold balancing, gradients, and model round-trip."""
+        routing = MoLRRoutingState(max_steps=3, threshold_lr=1e-3)
+        routing.configure_routes(1)
+        branch = MoLRBranch(
+            out_features=2,
+            in_features=2,
+            routing_state=routing,
+            route_index=0,
+            r=2,
+            alpha=2.0,
+        )
+        with torch.no_grad():
+            branch.A.copy_(torch.eye(2))
+            branch.B.fill_(1.0)
+            branch.latent_weight.zero_()
+            branch.router_weight.copy_(torch.tensor([1.0, 0.0]))
+            routing.thresholds[0].copy_(torch.tensor([0.5, 0.8, 0.0]))
+
+        x = torch.tensor([[1.0, 0.0], [-1.0, 0.0], [1.0, 0.0], [-1.0, 0.0]])
+        branch.train()
+        output = branch(x)
+        summary = routing.update_thresholds()
+        self.assertAlmostEqual(summary["mean_depth"], 0.5, places=6)
+        self.assertEqual(summary["depth_fractions"], [0.5, 0.5, 0.0, 0.0])
+        self.assertAlmostEqual(float(routing.thresholds[0, 0]), 0.499, places=7)
+        self.assertAlmostEqual(float(routing.thresholds[0, 1]), 0.799, places=6)
+        output.sum().backward()
+        for parameter in branch.parameters():
+            self.assertIsNotNone(parameter.grad)
+            self.assertTrue(torch.isfinite(parameter.grad).all())
+
+        torch.manual_seed(811)
+        standard = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test", lora_r=4, lora_alpha=8.0,
+            tune_mode="lora", pretrained=False,
+        )
+        torch.manual_seed(811)
+        model = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test", lora_r=4, lora_alpha=8.0,
+            lora_type="molr", molr_max_steps=2, molr_threshold_lr=1e-3,
+            tune_mode="lora", pretrained=False,
+        )
+        model.fc.load_state_dict(standard.fc.state_dict())
+        self.assertEqual(model.parameter_summary()["num_lora_modules"], 4)
+        self.assertEqual(model.parameter_summary()["trainable"], 3_217)
+
+        images = torch.randn(2, 3, 224, 224)
+        labels = torch.tensor([0.0, 1.0])
+        standard.eval()
+        model.eval()
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(standard(images)["logit"], model(images)["logit"], atol=1e-5))
+
+        frozen_weights = {
+            name: parameter.detach().clone()
+            for name, parameter in model.named_parameters() if not parameter.requires_grad
+        }
+        latent_before = model._lora_params[0].latent_weight.detach().clone()
+        router_before = model._lora_params[0].router_weight.detach().clone()
+        optimizer = torch.optim.AdamW(
+            [parameter for parameter in model.parameters() if parameter.requires_grad], lr=1e-2
+        )
+        model.train()
+        for _ in range(3):
+            optimizer.zero_grad(set_to_none=True)
+            loss = model(images, labels)["backward_loss"]
+            loss.backward()
+            for parameter in model.parameters():
+                if parameter.requires_grad:
+                    self.assertIsNotNone(parameter.grad)
+                    self.assertTrue(torch.isfinite(parameter.grad).all())
+            optimizer.step()
+            routing_summary = model.update_molr_thresholds()
+            self.assertAlmostEqual(routing_summary["mean_depth"], 2.0, places=6)
+        self.assertFalse(torch.equal(latent_before, model._lora_params[0].latent_weight))
+        self.assertFalse(torch.equal(router_before, model._lora_params[0].router_weight))
+        for name, parameter in model.named_parameters():
+            if name in frozen_weights:
+                self.assertTrue(torch.equal(frozen_weights[name], parameter))
+
+        model.eval()
+        with torch.no_grad():
+            expected = model(images)["logit"]
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "molr.pth"
+            torch.save(
+                {
+                    "model": model.state_dict(),
+                    "epoch": 0,
+                    "config": {
+                        "model_name": "ViT-Tiny-Test",
+                        "lora_r": 4,
+                        "lora_alpha": 8.0,
+                        "lora_type": "molr",
+                        "molr_max_steps": 2,
+                        "molr_threshold_lr": 1e-3,
+                        "tune_mode": "lora",
+                    },
+                },
+                checkpoint,
+            )
+            audit = verify_checkpoint(checkpoint)
+            self.assertTrue(audit["passed"])
+            self.assertGreater(audit["molr_extra_elements"], 0)
+            reloaded = load_model_from_checkpoint(
+                checkpoint_path=str(checkpoint),
+                model_name="", lora_r=None, lora_alpha=None, lora_qkv="",
+                lora_apply_out_proj=None, tune_mode="",
+                clip_weight_path="", clip_cache_dir="",
+                pretrained=False, device=torch.device("cpu"),
+            )
+            with torch.no_grad():
+                self.assertTrue(torch.allclose(expected, reloaded(images)["logit"], atol=1e-6))
+            self.assertTrue(torch.equal(model.molr_routing.thresholds, reloaded.molr_routing.thresholds))
+
+            reloaded.set_molr_inference_steps(0)
+            thresholds_before = reloaded.molr_routing.thresholds.clone()
+            with torch.no_grad():
+                for adapter in reloaded._lora_params:
+                    probe = torch.randn(3, adapter.in_features)
+                    self.assertTrue(torch.allclose(
+                        adapter(probe), torch.nn.functional.linear(probe, adapter.linear_delta_weight()),
+                        atol=1e-5,
+                    ))
+            self.assertTrue(torch.equal(thresholds_before, reloaded.molr_routing.thresholds))
+
+        # All tokens halting must still produce gradients for DDP's conditional parameters.
+        model.molr_routing.thresholds.fill_(1.0)
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+        model(images, labels)["backward_loss"].backward()
+        for parameter in model.parameters():
+            if parameter.requires_grad:
+                self.assertIsNotNone(parameter.grad)
+                self.assertTrue(torch.isfinite(parameter.grad).all())
 
 
 class TestSpectralAndMetrics(unittest.TestCase):
