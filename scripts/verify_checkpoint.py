@@ -65,7 +65,9 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
     molr_keys = [
         k for k in sd
         if k.endswith(".latent_weight") or k.endswith(".router_weight")
-        or k.endswith(".step_scale") or ".latent_norm." in k
+        or k.endswith(".conflict_weight") or k.endswith(".router_bias")
+        or k.endswith(".step_scale") or k.endswith(".anchor_scale")
+        or ".latent_norm." in k or ".spatial_conv." in k
     ]
     fc_keys = [k for k in sd if k.startswith("fc.")]
 

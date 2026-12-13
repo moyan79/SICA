@@ -87,6 +87,13 @@ def load_model_from_checkpoint(
         loop_layer_scale=loop_layer_scale_val,
         molr_max_steps=int(cfg.get("molr_max_steps", 2)),
         molr_threshold_lr=float(cfg.get("molr_threshold_lr", 1e-3)),
+        fa_shallow_blocks=int(cfg.get("fa_shallow_blocks", 8)),
+        fa_shallow_groups=int(cfg.get("fa_shallow_groups", 2)),
+        fa_deep_groups=int(cfg.get("fa_deep_groups", 0)),
+        fa_conflict_router=bool(cfg.get("fa_conflict_router", True)),
+        fa_spatial_conv=bool(cfg.get("fa_spatial_conv", True)),
+        fa_anchor_init=float(cfg.get("fa_anchor_init", 0.5)),
+        fa_global_budget=bool(cfg.get("fa_global_budget", True)),
         tune_mode=mode_val,
         clip_weight_path=clip_weight_path or None,
         clip_cache_dir=clip_cache_dir or None,
@@ -100,7 +107,7 @@ def load_model_from_checkpoint(
     else:
         state_dict = ckpt
 
-    missing, unexpected = model.load_state_dict(state_dict, strict=(lora_type_val == "molr"))
+    missing, unexpected = model.load_state_dict(state_dict, strict=(lora_type_val in {"molr", "fa_molr"}))
     if missing:
         print(f"[eval] WARNING missing keys ({len(missing)}): {missing[:5]}", flush=True)
     if unexpected:

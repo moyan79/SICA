@@ -47,7 +47,7 @@ class TrainConfig:
     lora_alpha: float = 16.0
     lora_qkv: str = "qkv"
     lora_apply_out_proj: bool = True
-    lora_type: str = "standard"  # standard | loop | gated_loop | layer_loop
+    lora_type: str = "standard"  # standard | loop | gated_loop | layer_loop | molr | fa_molr
     loop_steps: int = 3
     loop_init_gamma: float = 0.1
     loop_activation: str = "gelu"
@@ -57,6 +57,13 @@ class TrainConfig:
     loop_layer_scale: bool = True
     molr_max_steps: int = 2
     molr_threshold_lr: float = 1e-3
+    fa_shallow_blocks: int = 8
+    fa_shallow_groups: int = 2
+    fa_deep_groups: int = 0
+    fa_conflict_router: bool = True
+    fa_spatial_conv: bool = True
+    fa_anchor_init: float = 0.5
+    fa_global_budget: bool = True
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -251,7 +258,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
     _log(
         f"Starting SICA training | mode={cfg.tune_mode} lora_type={cfg.lora_type}"
         f"(T={cfg.loop_steps if cfg.lora_type in {'loop', 'gated_loop'} else 0},"
-        f"MoLR_T={cfg.molr_max_steps if cfg.lora_type == 'molr' else 0},"
+        f"MoLR_T={cfg.molr_max_steps if cfg.lora_type in {'molr', 'fa_molr'} else 0},"
         f"G={cfg.loop_groups if cfg.lora_type == 'layer_loop' else 0}) backbone={cfg.model_name} "
         f"r={cfg.lora_r} alpha={cfg.lora_alpha} domain_mode={cfg.domain_mode}({cfg.target_domain or 'all'})",
         log_file,
@@ -368,6 +375,13 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         loop_layer_scale=cfg.loop_layer_scale,
         molr_max_steps=cfg.molr_max_steps,
         molr_threshold_lr=cfg.molr_threshold_lr,
+        fa_shallow_blocks=cfg.fa_shallow_blocks,
+        fa_shallow_groups=cfg.fa_shallow_groups,
+        fa_deep_groups=cfg.fa_deep_groups,
+        fa_conflict_router=cfg.fa_conflict_router,
+        fa_spatial_conv=cfg.fa_spatial_conv,
+        fa_anchor_init=cfg.fa_anchor_init,
+        fa_global_budget=cfg.fa_global_budget,
         tune_mode=cfg.tune_mode,
         clip_weight_path=cfg.clip_weight_path or None,
         clip_cache_dir=cfg.clip_cache_dir or None,
@@ -393,7 +407,10 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
     no_decay_params = []
     no_decay_tokens = (
         "router_weight",
+        "conflict_weight",
+        "router_bias",
         "step_scale",
+        "anchor_scale",
         "latent_norm",
         "loop_norm",
         "gammas",
@@ -517,10 +534,15 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     optimizer.zero_grad(set_to_none=True)
 
                 if cfg.log_interval > 0 and ((it + 1) % cfg.log_interval == 0 or (it + 1) == total_iters):
-                    routing_log = (
-                        f" molr_mean_depth={routing_summary['mean_depth']:.3f}"
-                        if routing_summary is not None else ""
-                    )
+                    if routing_summary is not None:
+                        std_str = (
+                            f" route_std={routing_summary['route_depth_std']:.3f}"
+                            if "route_depth_std" in routing_summary
+                            else ""
+                        )
+                        routing_log = f" molr_mean_depth={routing_summary['mean_depth']:.3f}{std_str}"
+                    else:
+                        routing_log = ""
                     _log(
                         f"Epoch [{epoch + 1}/{cfg.epochs}] Iter [{it + 1}/{total_iters}] "
                         f"loss={loss_val:.4f} avg_loss={loss_sum / n_steps:.4f} lr={last_lr:.2e}{routing_log}",

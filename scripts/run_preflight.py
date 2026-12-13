@@ -25,9 +25,20 @@ def main() -> None:
     p.add_argument("--model-name", default="ViT-L/14")
     p.add_argument("--lora-r", type=int, default=8)
     p.add_argument("--lora-alpha", type=float, default=16.0)
-    p.add_argument("--lora-type", default="standard", choices=["standard", "loop", "gated_loop", "layer_loop", "molr"])
+    p.add_argument(
+        "--lora-type",
+        default="standard",
+        choices=["standard", "loop", "gated_loop", "layer_loop", "molr", "fa_molr"],
+    )
     p.add_argument("--molr-max-steps", type=int, default=2)
     p.add_argument("--molr-threshold-lr", type=float, default=1e-3)
+    p.add_argument("--fa-shallow-blocks", type=int, default=8)
+    p.add_argument("--fa-shallow-groups", type=int, default=2)
+    p.add_argument("--fa-deep-groups", type=int, default=0)
+    p.add_argument("--no-fa-conflict-router", action="store_true", default=False)
+    p.add_argument("--no-fa-spatial-conv", action="store_true", default=False)
+    p.add_argument("--fa-anchor-init", type=float, default=0.5)
+    p.add_argument("--no-fa-global-budget", action="store_true", default=False)
     p.add_argument("--loop-steps", type=int, default=3)
     p.add_argument("--loop-init-gamma", type=float, default=0.1)
     p.add_argument("--loop-activation", default="gelu", choices=["gelu", "silu", "relu", "tanh"])
@@ -56,6 +67,13 @@ def main() -> None:
         lora_type=args.lora_type,
         molr_max_steps=args.molr_max_steps,
         molr_threshold_lr=args.molr_threshold_lr,
+        fa_shallow_blocks=args.fa_shallow_blocks,
+        fa_shallow_groups=args.fa_shallow_groups,
+        fa_deep_groups=args.fa_deep_groups,
+        fa_conflict_router=not args.no_fa_conflict_router,
+        fa_spatial_conv=not args.no_fa_spatial_conv,
+        fa_anchor_init=args.fa_anchor_init,
+        fa_global_budget=not args.no_fa_global_budget,
         loop_steps=args.loop_steps,
         loop_init_gamma=args.loop_init_gamma,
         loop_activation=args.loop_activation,
@@ -111,7 +129,7 @@ def main() -> None:
         "model_name": args.model_name,
         "tune_mode": args.tune_mode,
         "lora_type": args.lora_type,
-        "molr_max_steps": args.molr_max_steps if args.lora_type == "molr" else 0,
+        "molr_max_steps": args.molr_max_steps if args.lora_type in {"molr", "fa_molr"} else 0,
         "molr_routing": routing_summary,
         "loop_steps": args.loop_steps if args.lora_type in {"loop", "gated_loop"} else 0,
         "loop_groups": args.loop_groups if args.lora_type == "layer_loop" else 0,

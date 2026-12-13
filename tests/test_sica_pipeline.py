@@ -598,6 +598,146 @@ class TestSICAModelAndLoRA(unittest.TestCase):
                 self.assertIsNotNone(parameter.grad)
                 self.assertTrue(torch.isfinite(parameter.grad).all())
 
+    def test_fa_molr_full_and_compact_end_to_end(self):
+        """FA-MoLR: shallow shared basis + mid-deep conflict router + 2D DWConv + global budget + Step=0 merge."""
+        from sica.models.fa_molr import FAMoLRBranch
+        from sica.models.lora import LayerLoopedLoRAParametrization
+
+        torch.manual_seed(11)
+        standard = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test", lora_r=4, lora_alpha=8.0, lora_type="standard",
+            tune_mode="lora", pretrained=False,
+        )
+        torch.manual_seed(11)
+        # ViT-Tiny-Test has 2 blocks: block 1 shallow shared linear, block 2 deep FA-MoLR
+        model = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test", lora_r=4, lora_alpha=8.0, lora_type="fa_molr",
+            molr_max_steps=2, molr_threshold_lr=0.01,
+            fa_shallow_blocks=1, fa_shallow_groups=1, fa_deep_groups=0,
+            fa_conflict_router=True, fa_spatial_conv=True, fa_anchor_init=0.5, fa_global_budget=True,
+            tune_mode="lora", pretrained=False,
+        )
+        model.fc.load_state_dict(standard.fc.state_dict())
+
+        # Verify hierarchical heterogeneity: 2 shallow LayerLooped + 2 deep FAMoLRBranch
+        self.assertEqual(model.parameter_summary()["num_lora_modules"], 4)
+        self.assertEqual(sum(isinstance(m, LayerLoopedLoRAParametrization) for m in model._lora_params), 2)
+        self.assertEqual(sum(isinstance(m, FAMoLRBranch) for m in model._lora_params), 2)
+
+        # At init (B == 0), FA-MoLR equals standard baseline identically
+        images = torch.randn(2, 3, 224, 224)
+        labels = torch.tensor([0.0, 1.0])
+        standard.eval()
+        model.eval()
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(standard(images)["logit"], model(images)["logit"], atol=1e-5))
+
+        # Train 3 steps and audit every trainable parameter gradient & frozen immutability
+        frozen_weights = {
+            name: p.detach().clone() for name, p in model.named_parameters() if not p.requires_grad
+        }
+        deep_branch = [m for m in model._lora_params if isinstance(m, FAMoLRBranch)][0]
+        conv_before = deep_branch.spatial_conv.weight.detach().clone()
+        conflict_before = deep_branch.conflict_weight.detach().clone()
+
+        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
+        model.train()
+        for _ in range(3):
+            optimizer.zero_grad(set_to_none=True)
+            loss = model(images, labels)["backward_loss"]
+            loss.backward()
+            for p in model.parameters():
+                if p.requires_grad:
+                    self.assertIsNotNone(p.grad)
+                    self.assertTrue(torch.isfinite(p.grad).all())
+                else:
+                    self.assertIsNone(p.grad)
+            optimizer.step()
+            rs = model.update_molr_thresholds()
+            self.assertGreater(rs["mean_depth"], 0.0)
+            self.assertLess(rs["mean_depth"], 2.0)
+            self.assertIn("route_depth_std", rs)
+
+        self.assertFalse(torch.equal(conv_before, deep_branch.spatial_conv.weight))
+        self.assertFalse(torch.equal(conflict_before, deep_branch.conflict_weight))
+        for name, p in model.named_parameters():
+            if name in frozen_weights:
+                self.assertTrue(torch.equal(frozen_weights[name], p))
+
+        # Checkpoint save, audit, strict reload & Step=0 exact linear mergeability
+        model.eval()
+        with torch.no_grad():
+            expected = model(images)["logit"]
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_path = Path(tmp) / "fa_molr.pth"
+            torch.save(
+                {
+                    "model": model.state_dict(),
+                    "epoch": 0,
+                    "config": {
+                        "model_name": "ViT-Tiny-Test",
+                        "lora_r": 4,
+                        "lora_alpha": 8.0,
+                        "lora_type": "fa_molr",
+                        "molr_max_steps": 2,
+                        "molr_threshold_lr": 0.01,
+                        "fa_shallow_blocks": 1,
+                        "fa_shallow_groups": 1,
+                        "fa_deep_groups": 0,
+                        "fa_conflict_router": True,
+                        "fa_spatial_conv": True,
+                        "fa_anchor_init": 0.5,
+                        "fa_global_budget": True,
+                        "tune_mode": "lora",
+                    },
+                },
+                ckpt_path,
+            )
+            audit = verify_checkpoint(ckpt_path)
+            self.assertTrue(audit["passed"])
+            self.assertEqual(audit["trainable_lora_plus_fc_elements"], model.parameter_summary()["trainable"])
+
+            reloaded = load_model_from_checkpoint(
+                checkpoint_path=str(ckpt_path),
+                model_name="", lora_r=None, lora_alpha=None, lora_qkv="",
+                lora_apply_out_proj=None, tune_mode="",
+                clip_weight_path="", clip_cache_dir="",
+                pretrained=False, device=torch.device("cpu"),
+            )
+            with torch.no_grad():
+                self.assertTrue(torch.allclose(expected, reloaded(images)["logit"], atol=1e-6))
+
+            # Step=0 exact linear merge equivalence
+            reloaded.set_molr_inference_steps(0)
+            with torch.no_grad():
+                for adapter in reloaded._lora_params:
+                    if isinstance(adapter, FAMoLRBranch):
+                        probe = torch.randn(17, 2, adapter.in_features)
+                        self.assertTrue(torch.allclose(
+                            adapter(probe),
+                            torch.nn.functional.linear(probe, adapter.linear_delta_weight()),
+                            atol=1e-5,
+                        ))
+
+        # Spectral weight iterator compatibility
+        layers = list(model.iter_attention_weights())
+        self.assertEqual(len(layers), 4)
+
+        # Compact mode (stage-shared deep bases) + all-halt DDP gradient safety
+        compact = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test", lora_r=4, lora_alpha=8.0, lora_type="fa_molr",
+            molr_max_steps=2, molr_threshold_lr=0.01,
+            fa_shallow_blocks=1, fa_shallow_groups=1, fa_deep_groups=1,
+            tune_mode="lora", pretrained=False,
+        )
+        compact.molr_routing.thresholds.fill_(1.0)
+        compact.train()
+        compact(images, labels)["backward_loss"].backward()
+        for p in compact.parameters():
+            if p.requires_grad:
+                self.assertIsNotNone(p.grad)
+                self.assertTrue(torch.isfinite(p.grad).all())
+
 
 class TestSpectralAndMetrics(unittest.TestCase):
     def test_svd_equations_2_to_8_identities(self):

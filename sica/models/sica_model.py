@@ -32,6 +32,7 @@ from .lora import (
     make_qkv_row_mask,
     parse_qkv_spec,
 )
+from .fa_molr import FAMoLRBranch, FAMoLRRoutingState
 from .molr import MoLRBranch, MoLRLinear, MoLRMultiheadAttention, MoLRRoutingState
 
 CHANNELS: Dict[str, int] = {
@@ -63,7 +64,7 @@ class CLIP_LORA_PURE(nn.Module):
         lora_alpha: float = 16.0,
         lora_qkv: str = "qkv",
         lora_apply_out_proj: bool = True,
-        lora_type: str = "standard",  # standard | loop | gated_loop | layer_loop
+        lora_type: str = "standard",  # standard | loop | gated_loop | layer_loop | molr | fa_molr
         loop_steps: int = 3,
         loop_init_gamma: float = 0.1,
         loop_activation: str = "gelu",
@@ -78,6 +79,13 @@ class CLIP_LORA_PURE(nn.Module):
         image_size: int = 224,
         molr_max_steps: int = 2,
         molr_threshold_lr: float = 1e-3,
+        fa_shallow_blocks: int = 8,
+        fa_shallow_groups: int = 2,
+        fa_deep_groups: int = 0,
+        fa_conflict_router: bool = True,
+        fa_spatial_conv: bool = True,
+        fa_anchor_init: float = 0.5,
+        fa_global_budget: bool = True,
     ):
         super().__init__()
         self.backbone_name = name
@@ -118,9 +126,9 @@ class CLIP_LORA_PURE(nn.Module):
         self.lora_qkv_set = parse_qkv_spec(lora_qkv)
 
         self.lora_type = lora_type.lower().strip()
-        if self.lora_type not in {"standard", "loop", "gated_loop", "layer_loop", "molr"}:
+        if self.lora_type not in {"standard", "loop", "gated_loop", "layer_loop", "molr", "fa_molr"}:
             raise ValueError(
-                f"Unknown lora_type={lora_type!r}; expected standard|loop|gated_loop|layer_loop|molr."
+                f"Unknown lora_type={lora_type!r}; expected standard|loop|gated_loop|layer_loop|molr|fa_molr."
             )
         self.loop_steps = int(loop_steps)
         self.loop_init_gamma = float(loop_init_gamma)
@@ -131,16 +139,36 @@ class CLIP_LORA_PURE(nn.Module):
         self.loop_layer_scale = bool(loop_layer_scale)
         self.molr_max_steps = int(molr_max_steps)
         self.molr_threshold_lr = float(molr_threshold_lr)
-        self.molr_routing = (
-            MoLRRoutingState(self.molr_max_steps, self.molr_threshold_lr)
-            if self.lora_type == "molr"
-            else None
-        )
+        self.fa_shallow_blocks = int(fa_shallow_blocks)
+        self.fa_shallow_groups = int(fa_shallow_groups)
+        self.fa_deep_groups = int(fa_deep_groups)
+        self.fa_conflict_router = bool(fa_conflict_router)
+        self.fa_spatial_conv = bool(fa_spatial_conv)
+        self.fa_anchor_init = float(fa_anchor_init)
+        self.fa_global_budget = bool(fa_global_budget)
+
+        if self.lora_type == "molr":
+            self.molr_routing: Optional[Union[MoLRRoutingState, FAMoLRRoutingState]] = MoLRRoutingState(
+                self.molr_max_steps, self.molr_threshold_lr
+            )
+        elif self.lora_type == "fa_molr":
+            self.molr_routing = FAMoLRRoutingState(
+                self.molr_max_steps, self.molr_threshold_lr, global_budget=self.fa_global_budget
+            )
+        else:
+            self.molr_routing = None
 
         self.shared_lora_bases = nn.ModuleDict()
-        self._lora_params: List[Union[LoRAParametrization, LayerLoopedLoRAParametrization, LoopedLoRABranch, MoLRBranch]] = []
+        self._lora_params: List[
+            Union[LoRAParametrization, LayerLoopedLoRAParametrization, LoopedLoRABranch, MoLRBranch, FAMoLRBranch]
+        ] = []
         self._lora_records: List[
-            Tuple[str, nn.Module, str, Union[LoRAParametrization, LayerLoopedLoRAParametrization, LoopedLoRABranch, MoLRBranch]]
+            Tuple[
+                str,
+                nn.Module,
+                str,
+                Union[LoRAParametrization, LayerLoopedLoRAParametrization, LoopedLoRABranch, MoLRBranch, FAMoLRBranch],
+            ]
         ] = []
         if tune_mode.lower().strip() == "lora" or self.lora_r > 0:
             if self.lora_type == "standard":
@@ -149,6 +177,8 @@ class CLIP_LORA_PURE(nn.Module):
                 self._inject_layer_loop_lora_into_visual_attention()
             elif self.lora_type == "molr":
                 self._inject_molr_into_visual_attention()
+            elif self.lora_type == "fa_molr":
+                self._inject_fa_molr_into_visual_attention()
             else:
                 self._inject_looped_lora_into_visual_attention()
 
@@ -485,18 +515,211 @@ class CLIP_LORA_PURE(nn.Module):
                     )
                     attn.proj = MoLRLinear(projection, branch)
 
+    def _inject_fa_molr_into_visual_attention(self) -> None:
+        """Inject FA-MoLR: shallow weight-tied linear LoRA bases + mid-deep forensics-aware recursive branches."""
+        blocks = self._find_transformer_blocks()
+        if blocks is None:
+            raise ValueError(f"FA-MoLR requires a transformer backbone, got {self.backbone_name!r}.")
+
+        targets = []
+        for index, block in enumerate(blocks):
+            attn = getattr(block, "attn", None)
+            if isinstance(attn, nn.MultiheadAttention) or (hasattr(attn, "qkv") and isinstance(attn.qkv, nn.Linear)):
+                targets.append((index, index + 1, block, attn))
+            else:
+                raise ValueError(f"Unsupported FA-MoLR attention in visual block {index + 1}.")
+
+        num_blocks = len(targets)
+        n_shallow = min(max(self.fa_shallow_blocks, 0), max(num_blocks - 1, 0))
+        n_deep = num_blocks - n_shallow
+        per_block_routes = 2 if self.lora_apply_out_proj else 1
+        self.molr_routing.configure_routes(n_deep * per_block_routes)
+
+        def _get_or_create_basis(key: str, out_f: int, in_f: int, row_mask: Optional[torch.Tensor]) -> SharedLoRABasis:
+            if key not in self.shared_lora_bases:
+                self.shared_lora_bases[key] = SharedLoRABasis(
+                    out_features=out_f,
+                    in_features=in_f,
+                    r=self.lora_r,
+                    alpha=self.lora_alpha,
+                    row_mask=row_mask,
+                )
+            return self.shared_lora_bases[key]
+
+        route_cursor = 0
+
+        def _make_fa_branch(
+            layer_id: int,
+            out_f: int,
+            in_f: int,
+            row_mask: Optional[torch.Tensor],
+            module: nn.Module,
+            attr: str,
+            name: str,
+            shared_basis: Optional[SharedLoRABasis],
+        ) -> FAMoLRBranch:
+            nonlocal route_cursor
+            branch = FAMoLRBranch(
+                out_features=out_f,
+                in_features=in_f,
+                routing_state=self.molr_routing,
+                route_index=route_cursor,
+                r=self.lora_r,
+                alpha=self.lora_alpha,
+                row_mask=None if shared_basis is not None else row_mask,
+                shared_basis=shared_basis,
+                use_conflict_router=self.fa_conflict_router,
+                use_spatial_conv=self.fa_spatial_conv,
+                anchor_init=self.fa_anchor_init,
+            )
+            route_cursor += 1
+            branch.layer_id = layer_id
+            branch.lora_name = name
+            self._lora_params.append(branch)
+            self._lora_records.append((f"block{layer_id:02d}.{name}", module, attr, branch))
+            return branch
+
+        shallow_groups = min(max(self.fa_shallow_groups, 1), max(n_shallow, 1)) if n_shallow > 0 else 0
+        deep_groups = min(self.fa_deep_groups, max(n_deep, 1)) if self.fa_deep_groups > 0 else 0
+
+        for idx, layer_id, block, attn in targets:
+            if idx < n_shallow:
+                # Shallow stage: weight-tied linear LoRA (no hard early exit, protects IMDL boundaries)
+                sg = (idx * shallow_groups) // n_shallow
+                if isinstance(attn, nn.MultiheadAttention):
+                    out_f, in_f = attn.in_proj_weight.shape
+                    row_mask = make_qkv_row_mask(out_f, self.lora_qkv_set)
+                    basis = _get_or_create_basis(f"shallow_g{sg}_in_proj", out_f, in_f, row_mask)
+                    lp = LayerLoopedLoRAParametrization(basis, use_layer_scale=True)
+                    lp.layer_id = layer_id
+                    lp.group_id = sg
+                    lp.lora_name = "in_proj_weight"
+                    parametrize.register_parametrization(attn, "in_proj_weight", lp)
+                    self._lora_params.append(lp)
+                    self._lora_records.append((f"block{layer_id:02d}.in_proj_weight", attn, "in_proj_weight", lp))
+
+                    if self.lora_apply_out_proj and hasattr(attn, "out_proj"):
+                        target_out = attn.out_proj
+                        basis_out = _get_or_create_basis(
+                            f"shallow_g{sg}_out_proj", target_out.out_features, target_out.in_features, None
+                        )
+                        lp_out = LayerLoopedLoRAParametrization(basis_out, use_layer_scale=True)
+                        lp_out.layer_id = layer_id
+                        lp_out.group_id = sg
+                        lp_out.lora_name = "out_proj.weight"
+                        parametrize.register_parametrization(target_out, "weight", lp_out)
+                        self._lora_params.append(lp_out)
+                        self._lora_records.append(
+                            (f"block{layer_id:02d}.out_proj.weight", target_out, "weight", lp_out)
+                        )
+                else:
+                    target_qkv = attn.qkv
+                    row_mask = make_qkv_row_mask(target_qkv.out_features, self.lora_qkv_set)
+                    basis = _get_or_create_basis(
+                        f"shallow_g{sg}_qkv", target_qkv.out_features, target_qkv.in_features, row_mask
+                    )
+                    lp = LayerLoopedLoRAParametrization(basis, use_layer_scale=True)
+                    lp.layer_id = layer_id
+                    lp.group_id = sg
+                    lp.lora_name = "qkv.weight"
+                    parametrize.register_parametrization(target_qkv, "weight", lp)
+                    self._lora_params.append(lp)
+                    self._lora_records.append((f"block{layer_id:02d}.qkv.weight", target_qkv, "weight", lp))
+
+                    if self.lora_apply_out_proj and hasattr(attn, "proj") and isinstance(attn.proj, nn.Linear):
+                        target_proj = attn.proj
+                        basis_p = _get_or_create_basis(
+                            f"shallow_g{sg}_proj", target_proj.out_features, target_proj.in_features, None
+                        )
+                        lp_proj = LayerLoopedLoRAParametrization(basis_p, use_layer_scale=True)
+                        lp_proj.layer_id = layer_id
+                        lp_proj.group_id = sg
+                        lp_proj.lora_name = "proj.weight"
+                        parametrize.register_parametrization(target_proj, "weight", lp_proj)
+                        self._lora_params.append(lp_proj)
+                        self._lora_records.append(
+                            (f"block{layer_id:02d}.proj.weight", target_proj, "weight", lp_proj)
+                        )
+            else:
+                # Mid-deep stage: Forensics-Aware MoLR branches
+                deep_idx = idx - n_shallow
+                dg = (deep_idx * deep_groups) // n_deep if deep_groups > 0 else -1
+                if isinstance(attn, nn.MultiheadAttention):
+                    out_f, in_f = attn.in_proj_weight.shape
+                    row_mask = make_qkv_row_mask(out_f, self.lora_qkv_set)
+                    in_basis = (
+                        _get_or_create_basis(f"deep_g{dg}_in_proj", out_f, in_f, row_mask)
+                        if dg >= 0
+                        else None
+                    )
+                    in_branch = _make_fa_branch(
+                        layer_id, out_f, in_f, row_mask, attn, "in_proj_weight", "in_proj_weight", in_basis
+                    )
+                    out_branch = None
+                    if self.lora_apply_out_proj:
+                        proj = attn.out_proj
+                        out_basis = (
+                            _get_or_create_basis(f"deep_g{dg}_out_proj", proj.out_features, proj.in_features, None)
+                            if dg >= 0
+                            else None
+                        )
+                        out_branch = _make_fa_branch(
+                            layer_id,
+                            proj.out_features,
+                            proj.in_features,
+                            None,
+                            proj,
+                            "weight",
+                            "out_proj.weight",
+                            out_basis,
+                        )
+                    block.attn = MoLRMultiheadAttention(attn, in_branch, out_branch)
+                else:
+                    proj = attn.qkv
+                    row_mask = make_qkv_row_mask(proj.out_features, self.lora_qkv_set)
+                    qkv_basis = (
+                        _get_or_create_basis(f"deep_g{dg}_qkv", proj.out_features, proj.in_features, row_mask)
+                        if dg >= 0
+                        else None
+                    )
+                    branch = _make_fa_branch(
+                        layer_id, proj.out_features, proj.in_features, row_mask, proj, "weight", "qkv.weight", qkv_basis
+                    )
+                    attn.qkv = MoLRLinear(proj, branch)
+                    if self.lora_apply_out_proj:
+                        proj_out = attn.proj
+                        out_basis = (
+                            _get_or_create_basis(
+                                f"deep_g{dg}_proj", proj_out.out_features, proj_out.in_features, None
+                            )
+                            if dg >= 0
+                            else None
+                        )
+                        branch_out = _make_fa_branch(
+                            layer_id,
+                            proj_out.out_features,
+                            proj_out.in_features,
+                            None,
+                            proj_out,
+                            "weight",
+                            "proj.weight",
+                            out_basis,
+                        )
+                        attn.proj = MoLRLinear(proj_out, branch_out)
+
     def update_molr_thresholds(self, distributed: bool = False) -> Optional[Dict[str, Any]]:
         if self.molr_routing is None or self.tune_mode != "lora" or not self.training:
             return None
         return self.molr_routing.update_thresholds(distributed=distributed)
 
     def set_molr_inference_steps(self, steps: int) -> None:
-        if self.lora_type != "molr":
-            raise ValueError("MoLR inference steps require lora_type='molr'.")
+        if self.lora_type not in {"molr", "fa_molr"}:
+            raise ValueError("MoLR inference steps require lora_type='molr' or 'fa_molr'.")
         if steps < 0 or steps > self.molr_max_steps:
             raise ValueError(f"MoLR inference steps must be in [0, {self.molr_max_steps}], got {steps}.")
         for branch in self._lora_params:
-            branch.inference_steps = int(steps)
+            if isinstance(branch, (MoLRBranch, FAMoLRBranch)):
+                branch.inference_steps = int(steps)
 
     def _set_lora_forward_enabled(self, enabled: bool) -> None:
         for lp in self._lora_params:
@@ -593,7 +816,9 @@ class CLIP_LORA_PURE(nn.Module):
             "lora_type": self.lora_type,
             "loop_steps": self.loop_steps if self.lora_type in {"loop", "gated_loop"} else 0,
             "loop_groups": self.loop_groups if self.lora_type == "layer_loop" else 0,
-            "molr_max_steps": self.molr_max_steps if self.lora_type == "molr" else 0,
+            "molr_max_steps": self.molr_max_steps if self.lora_type in {"molr", "fa_molr"} else 0,
+            "fa_shallow_blocks": self.fa_shallow_blocks if self.lora_type == "fa_molr" else 0,
+            "fa_deep_groups": self.fa_deep_groups if self.lora_type == "fa_molr" else 0,
         }
 
     def forward(
