@@ -33,8 +33,10 @@ from scripts.verify_checkpoint import verify_checkpoint
 
 class TestSICAModelAndLoRA(unittest.TestCase):
     def test_molr_threshold_update_reduces_per_adapter_rank_counts(self):
-        routing = MoLRRoutingState(max_steps=2, threshold_lr=1e-3)
+        routing = MoLRRoutingState(max_steps=2, threshold_lr=0.06)
         routing.configure_routes(2)
+        # Initial thresholds start at 0.5 (center of sigmoid)
+        self.assertTrue(torch.allclose(routing.thresholds, torch.full((2, 2), 0.5)))
         device = torch.device("cpu")
 
         routing.record_step(0, 0, 4, torch.tensor(4), device)
@@ -58,11 +60,11 @@ class TestSICAModelAndLoRA(unittest.TestCase):
         with patch("sica.models.molr.dist.all_reduce", side_effect=add_remote_counts):
             summary = routing.update_thresholds(distributed=True)
 
-        self.assertTrue(torch.allclose(
-            routing.thresholds,
-            torch.tensor([[-1e-3, 0.0], [-1e-3, 1e-3]]),
-            atol=1e-8,
-        ))
+        # Target continue fractions for T=2: step 0 -> 2/3, step 1 -> 1/2
+        # Route 0: obs=[4/8=0.5, 2/4=0.5] -> delta = 0.06 * [0.5 - 2/3, 0.5 - 0.5] = [-0.01, 0.0]
+        # Route 1: obs=[4/8=0.5, 4/4=1.0] -> delta = 0.06 * [0.5 - 2/3, 1.0 - 0.5] = [-0.01, +0.03]
+        expected_thresh = torch.tensor([[0.49, 0.50], [0.49, 0.53]])
+        self.assertTrue(torch.allclose(routing.thresholds, expected_thresh, atol=1e-6))
         self.assertAlmostEqual(summary["mean_depth"], 0.875, places=6)
         self.assertEqual(summary["depth_fractions"], [0.5, 0.125, 0.375])
         self.assertEqual(summary["continue_fractions"], [0.5, 0.75])
@@ -449,8 +451,8 @@ class TestSICAModelAndLoRA(unittest.TestCase):
                 self.assertTrue(torch.allclose(expected_logit, reloaded(x)["logit"], atol=1e-6))
 
     def test_molr_token_routing_threshold_update_and_checkpoint_reload(self):
-        """Check token-wise stopping, threshold balancing, gradients, and model round-trip."""
-        routing = MoLRRoutingState(max_steps=3, threshold_lr=1e-3)
+        """Check token-wise stopping, proportional threshold balancing, gradients, and model round-trip."""
+        routing = MoLRRoutingState(max_steps=3, threshold_lr=0.04)
         routing.configure_routes(1)
         branch = MoLRBranch(
             out_features=2,
@@ -460,6 +462,11 @@ class TestSICAModelAndLoRA(unittest.TestCase):
             r=2,
             alpha=2.0,
         )
+        # Verify step_encoding is non-degenerate and softly scaled even for max_steps=2
+        enc2 = MoLRBranch._make_step_encoding(max_steps=2, rank=8)
+        self.assertGreater(float(enc2[:, 0::2].abs().max().item()), 0.0)
+        self.assertLess(float(enc2[0].norm().item()), 0.5)
+
         with torch.no_grad():
             branch.A.copy_(torch.eye(2))
             branch.B.fill_(1.0)
@@ -473,8 +480,11 @@ class TestSICAModelAndLoRA(unittest.TestCase):
         summary = routing.update_thresholds()
         self.assertAlmostEqual(summary["mean_depth"], 0.5, places=6)
         self.assertEqual(summary["depth_fractions"], [0.5, 0.5, 0.0, 0.0])
-        self.assertAlmostEqual(float(routing.thresholds[0, 0]), 0.499, places=7)
-        self.assertAlmostEqual(float(routing.thresholds[0, 1]), 0.799, places=6)
+        # T=3 targets: step0=3/4, step1=2/3; obs: step0=0.5, step1=0.0
+        self.assertAlmostEqual(float(routing.thresholds[0, 0]), 0.5 + 0.04 * (0.5 - 0.75), places=6)
+        self.assertAlmostEqual(float(routing.thresholds[0, 1]), 0.8 + 0.04 * (0.0 - 2.0 / 3.0), places=6)
+        self.assertGreaterEqual(float(routing.thresholds.min().item()), 0.0)
+        self.assertLessEqual(float(routing.thresholds.max().item()), 1.0)
         output.sum().backward()
         for parameter in branch.parameters():
             self.assertIsNotNone(parameter.grad)
@@ -488,12 +498,13 @@ class TestSICAModelAndLoRA(unittest.TestCase):
         torch.manual_seed(811)
         model = CLIP_LORA_PURE(
             name="ViT-Tiny-Test", lora_r=4, lora_alpha=8.0,
-            lora_type="molr", molr_max_steps=2, molr_threshold_lr=1e-3,
+            lora_type="molr", molr_max_steps=2, molr_threshold_lr=0.01,
             tune_mode="lora", pretrained=False,
         )
         model.fc.load_state_dict(standard.fc.state_dict())
         self.assertEqual(model.parameter_summary()["num_lora_modules"], 4)
-        self.assertEqual(model.parameter_summary()["trainable"], 3_217)
+        # Extra per MoLR branch (r=4): latent_weight(16) + router_weight(4) + latent_norm(8) + step_scale(1) = 29
+        self.assertEqual(model.parameter_summary()["trainable"], 3_137 + 4 * 29)
 
         images = torch.randn(2, 3, 224, 224)
         labels = torch.tensor([0.0, 1.0])
@@ -522,7 +533,9 @@ class TestSICAModelAndLoRA(unittest.TestCase):
                     self.assertTrue(torch.isfinite(parameter.grad).all())
             optimizer.step()
             routing_summary = model.update_molr_thresholds()
-            self.assertAlmostEqual(routing_summary["mean_depth"], 2.0, places=6)
+            # Thresholds start at 0.5 -> genuine token routing activates from step 1 (0 < mean_depth < 2)
+            self.assertGreater(routing_summary["mean_depth"], 0.0)
+            self.assertLess(routing_summary["mean_depth"], 2.0)
         self.assertFalse(torch.equal(latent_before, model._lora_params[0].latent_weight))
         self.assertFalse(torch.equal(router_before, model._lora_params[0].router_weight))
         for name, parameter in model.named_parameters():
@@ -544,7 +557,7 @@ class TestSICAModelAndLoRA(unittest.TestCase):
                         "lora_alpha": 8.0,
                         "lora_type": "molr",
                         "molr_max_steps": 2,
-                        "molr_threshold_lr": 1e-3,
+                        "molr_threshold_lr": 0.01,
                         "tune_mode": "lora",
                     },
                 },
@@ -552,7 +565,7 @@ class TestSICAModelAndLoRA(unittest.TestCase):
             )
             audit = verify_checkpoint(checkpoint)
             self.assertTrue(audit["passed"])
-            self.assertGreater(audit["molr_extra_elements"], 0)
+            self.assertEqual(audit["molr_extra_elements"], 4 * 29)
             reloaded = load_model_from_checkpoint(
                 checkpoint_path=str(checkpoint),
                 model_name="", lora_r=None, lora_alpha=None, lora_qkv="",

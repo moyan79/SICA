@@ -8,7 +8,7 @@ lora_qkv: qkv
 lora_apply_out_proj: true
 lora_type: molr
 molr_max_steps: 2
-molr_threshold_lr: 0.001
+molr_threshold_lr: 0.01
 tune_mode: lora
 pretrained: true
 

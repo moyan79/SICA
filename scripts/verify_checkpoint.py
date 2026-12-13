@@ -62,7 +62,11 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
             or ".gate_proj." in k or k.endswith(".gate_bias")
             or k.endswith(".layer_scale"))
     ]
-    molr_keys = [k for k in sd if k.endswith(".latent_weight") or k.endswith(".router_weight")]
+    molr_keys = [
+        k for k in sd
+        if k.endswith(".latent_weight") or k.endswith(".router_weight")
+        or k.endswith(".step_scale") or ".latent_norm." in k
+    ]
     fc_keys = [k for k in sd if k.startswith("fc.")]
 
     total_numel = 0

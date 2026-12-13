@@ -389,12 +389,33 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         else raw_model
     )
 
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    decay_params = []
+    no_decay_params = []
+    no_decay_tokens = (
+        "router_weight",
+        "step_scale",
+        "latent_norm",
+        "loop_norm",
+        "gammas",
+        "gate_bias",
+        "layer_scale",
+    )
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim <= 1 or name.endswith(".bias") or any(tok in name for tok in no_decay_tokens):
+            no_decay_params.append(p)
+        else:
+            decay_params.append(p)
+    trainable_params = decay_params + no_decay_params
+    param_groups = [
+        {"params": decay_params, "weight_decay": cfg.weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
     optimizer = torch.optim.AdamW(
-        trainable_params,
+        param_groups,
         lr=cfg.lr,
         betas=tuple(cfg.betas),
-        weight_decay=cfg.weight_decay,
     )
     scaler = _make_grad_scaler(device, cfg.use_amp)
 

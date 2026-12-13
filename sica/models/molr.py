@@ -1,9 +1,20 @@
-"""Mixture of Latent Recursions (MoLR) adapters for SICA."""
+"""Mixture of Latent Recursions (MoLR) adapters for SICA.
+
+Design highlights:
+  - Per-adapter routing thresholds initialized at 0.5 (center of sigmoid(0)) and
+    clamped to [0.0, 1.0], updated smoothly via proportional balancing
+    `threshold_lr * (observed - target)` synchronized across DDP ranks.
+  - Pure fixed-shape tensor masking inside `forward()` (zero `.nonzero()`,
+    zero `index_select`/`index_copy`, zero GPU->CPU sync stalls).
+  - Stabilized nonlinear latent recursion: LayerNorm + scaled non-degenerate
+    sinusoidal step encoding + small-init shared latent_weight + GELU + learnable
+    damped residual `step_scale`.
+"""
 
 from __future__ import annotations
 
 import math
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -23,16 +34,17 @@ class MoLRRoutingState(nn.Module):
 
         self.max_steps = int(max_steps)
         self.threshold_lr = float(threshold_lr)
-        self.register_buffer("thresholds", torch.zeros(0, self.max_steps))
+        self.register_buffer("thresholds", torch.full((0, self.max_steps), 0.5))
         self._routing_counts: Optional[torch.Tensor] = None
         self._depth_counts: Optional[torch.Tensor] = None
 
     def configure_routes(self, num_routes: int) -> None:
         if num_routes <= 0:
             raise ValueError("MoLR requires at least one injected adapter route.")
-        self.thresholds = torch.zeros(
-            num_routes,
-            self.max_steps,
+        # Initialize at 0.5 (center of sigmoid) so token routing activates from step 1.
+        self.thresholds = torch.full(
+            (num_routes, self.max_steps),
+            0.5,
             dtype=self.thresholds.dtype,
             device=self.thresholds.device,
         )
@@ -45,8 +57,8 @@ class MoLRRoutingState(nn.Module):
         self,
         route_index: int,
         step: int,
-        active_count: int,
-        continued_count: torch.Tensor,
+        active_count: Union[int, torch.Tensor],
+        continued_count: Union[int, torch.Tensor],
         device: torch.device,
     ) -> None:
         if self._routing_counts is None or self._routing_counts.device != device:
@@ -58,16 +70,35 @@ class MoLRRoutingState(nn.Module):
                 dtype=torch.float64,
                 device=device,
             )
-        self._routing_counts[route_index, step, 0] += active_count
-        continued = continued_count.to(device=device, dtype=self._routing_counts.dtype)
+        active = (
+            active_count.to(device=device, dtype=self._routing_counts.dtype)
+            if isinstance(active_count, torch.Tensor)
+            else torch.tensor(float(active_count), dtype=self._routing_counts.dtype, device=device)
+        )
+        continued = (
+            continued_count.to(device=device, dtype=self._routing_counts.dtype)
+            if isinstance(continued_count, torch.Tensor)
+            else torch.tensor(float(continued_count), dtype=self._routing_counts.dtype, device=device)
+        )
+        self._routing_counts[route_index, step, 0] += active
         self._routing_counts[route_index, step, 1] += continued
-        self._depth_counts[route_index, step] += active_count - continued
+        self._depth_counts[route_index, step] += active - continued
 
     @torch.no_grad()
-    def record_final_depth(self, route_index: int, active_count: int, device: torch.device) -> None:
+    def record_final_depth(
+        self,
+        route_index: int,
+        active_count: Union[int, torch.Tensor],
+        device: torch.device,
+    ) -> None:
         if self._depth_counts is None or self._depth_counts.device != device:
             return
-        self._depth_counts[route_index, self.max_steps] += active_count
+        active = (
+            active_count.to(device=device, dtype=self._depth_counts.dtype)
+            if isinstance(active_count, torch.Tensor)
+            else torch.tensor(float(active_count), dtype=self._depth_counts.dtype, device=device)
+        )
+        self._depth_counts[route_index, self.max_steps] += active
 
     @torch.no_grad()
     def update_thresholds(self, distributed: bool = False) -> Optional[dict[str, Any]]:
@@ -84,10 +115,14 @@ class MoLRRoutingState(nn.Module):
         continued_counts = counts[:, :, 1]
         observed = continued_counts / active_counts.clamp_min(1.0)
         steps = torch.arange(self.max_steps, device=counts.device, dtype=counts.dtype)
+        # Uniform depth target: p_continue(s) = (T - s) / (T - s + 1)
         target = (self.max_steps - steps) / (self.max_steps - steps + 1.0)
         valid_steps = active_counts > 0
-        threshold_delta = self.threshold_lr * torch.sign(observed - target) * valid_steps
+
+        # Smooth proportional adjustment avoids fixed-step sign oscillation around 0.5
+        threshold_delta = self.threshold_lr * (observed - target) * valid_steps
         self.thresholds.add_(threshold_delta.to(device=self.thresholds.device, dtype=self.thresholds.dtype))
+        self.thresholds.clamp_(0.0, 1.0)
 
         total_depths = depth_counts.sum(dim=0)
         total_tokens = total_depths.sum().clamp_min(1.0)
@@ -111,7 +146,7 @@ class MoLRRoutingState(nn.Module):
 
 
 class MoLRBranch(nn.Module):
-    """LoRA side branch with token-wise, threshold-routed latent recursion."""
+    """LoRA side branch with vectorized, zero-sync, threshold-routed latent recursion."""
 
     def __init__(
         self,
@@ -142,10 +177,14 @@ class MoLRBranch(nn.Module):
         self._routing_state_ref = (routing_state,)
         self.A = nn.Parameter(torch.empty(self.r, self.in_features))
         self.B = nn.Parameter(torch.zeros(self.out_features, self.r))
+        self.latent_norm = nn.LayerNorm(self.r)
         self.latent_weight = nn.Parameter(torch.empty(self.r, self.r))
         self.router_weight = nn.Parameter(torch.empty(self.r))
+        self.step_scale = nn.Parameter(torch.tensor(0.2))
+        self.act = nn.GELU()
+
         nn.init.kaiming_uniform_(self.A, a=5**0.5)
-        nn.init.kaiming_uniform_(self.latent_weight, a=5**0.5)
+        nn.init.normal_(self.latent_weight, mean=0.0, std=0.02)
         nn.init.normal_(self.router_weight, mean=0.0, std=0.02)
 
         if row_mask is None:
@@ -162,15 +201,16 @@ class MoLRBranch(nn.Module):
         return self._routing_state_ref[0]
 
     @staticmethod
-    def _make_step_encoding(max_steps: int, rank: int) -> torch.Tensor:
+    def _make_step_encoding(max_steps: int, rank: int, scale: float = 0.1) -> torch.Tensor:
+        """Non-degenerate, softly scaled sinusoidal step encoding (works for any max_steps >= 1)."""
         encoding = torch.zeros(max_steps, rank, dtype=torch.float32)
         for step in range(max_steps):
             for pair in range((rank + 1) // 2):
-                angle = 2.0 * math.pi * step * (pair + 1) / max_steps
+                angle = math.pi * (step + 1) * (pair + 1) / (max_steps + 1)
                 coordinate = 2 * pair
-                encoding[step, coordinate] = math.sin(angle)
+                encoding[step, coordinate] = scale * math.sin(angle)
                 if coordinate + 1 < rank:
-                    encoding[step, coordinate + 1] = math.cos(angle)
+                    encoding[step, coordinate + 1] = scale * math.cos(angle)
         return encoding
 
     def linear_delta_weight(self) -> torch.Tensor:
@@ -185,49 +225,46 @@ class MoLRBranch(nn.Module):
             return x.new_zeros((*x.shape[:-1], self.out_features))
 
         latent = F.linear(x, self.A.to(dtype=x.dtype)).reshape(-1, self.r)
-        active_indices = torch.arange(latent.shape[0], device=latent.device)
+        active_mask = torch.ones(latent.shape[0], dtype=torch.bool, device=latent.device)
 
         steps = self.max_steps if self.training else self.inference_steps
         for step in range(steps):
-            if active_indices.numel() == 0:
-                break
-
-            active_latent = latent.index_select(0, active_indices)
-            # Keep routing comparisons in float32 under AMP.
-            scores = torch.sigmoid((active_latent.float() * self.router_weight.float()).sum(dim=-1))
+            # Keep routing comparisons in float32 under AMP (pure GPU ops, zero host sync).
+            scores = torch.sigmoid((latent.float() * self.router_weight.float()).sum(dim=-1))
             threshold = self.routing_state.threshold(self.route_index, step)
-            continue_mask = scores > threshold
-            continued_indices = active_indices[continue_mask]
+            continue_mask = active_mask & (scores > threshold)
 
             if self.training:
-                active_count = int(active_indices.numel())
                 self.routing_state.record_step(
                     route_index=self.route_index,
                     step=step,
-                    active_count=active_count,
+                    active_count=active_mask.sum(),
                     continued_count=continue_mask.sum(),
                     device=latent.device,
                 )
 
-            if continued_indices.numel() > 0:
-                continued_latent = active_latent[continue_mask]
-                stage = self.step_encoding[step].to(dtype=continued_latent.dtype)
-                residual = F.linear(continued_latent + stage, self.latent_weight.to(dtype=latent.dtype))
-                scale = scores[continue_mask].to(dtype=latent.dtype).unsqueeze(-1)
-                updated_latent = continued_latent + scale * residual
-                latent = latent.index_copy(0, continued_indices, updated_latent)
-
-            active_indices = continued_indices
+            stage = self.step_encoding[step].to(dtype=latent.dtype)
+            h = self.latent_norm(latent) + stage
+            residual = self.act(F.linear(h, self.latent_weight.to(dtype=h.dtype)))
+            gate = (scores * continue_mask.to(dtype=scores.dtype)).to(dtype=latent.dtype).unsqueeze(-1)
+            latent = latent + self.step_scale.to(dtype=latent.dtype) * gate * residual
+            active_mask = continue_mask
 
         if self.training:
             self.routing_state.record_final_depth(
                 route_index=self.route_index,
-                active_count=int(active_indices.numel()),
+                active_count=active_mask.sum(),
                 device=latent.device,
             )
-            # Keep a zero gradient for conditional parameters when every token halts.
-            # DDP can then use its normal reducer with find_unused_parameters=False.
-            conditional_zero = (self.latent_weight.sum() + self.router_weight.sum()) * 0.0
+            # Keep every MoLR parameter connected to the graph for DDP (find_unused_parameters=False)
+            # even when all tokens halt at step 0.
+            conditional_zero = (
+                self.latent_weight.sum()
+                + self.router_weight.sum()
+                + self.step_scale.sum()
+                + self.latent_norm.weight.sum()
+                + self.latent_norm.bias.sum()
+            ) * 0.0
             latent = latent + conditional_zero.to(dtype=latent.dtype)
 
         output = F.linear(latent.reshape(*x.shape[:-1], self.r), self.B.to(dtype=latent.dtype))
