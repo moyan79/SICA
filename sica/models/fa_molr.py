@@ -127,14 +127,18 @@ class FAMoLRRoutingState(nn.Module):
         target = (self.max_steps - steps) / (self.max_steps - steps + 1.0)
 
         if self.global_budget:
-            # Cross-layer global budget: adjust a single shared baseline per step across all routes,
-            # allowing individual routes to freely specialize their depth via learnable `router_bias`.
+            # Cross-layer global budget (80%) + gentle anti-collapse per-route damping (20%):
+            # allows free cross-layer depth specialization via learnable `router_bias` while
+            # preventing any individual route from permanently dying at 0% or saturating at 100%.
             global_active = active_counts.sum(dim=0)
             global_continued = continued_counts.sum(dim=0)
             global_observed = global_continued / global_active.clamp_min(1.0)
-            valid = global_active > 0
-            step_delta = self.threshold_lr * (global_observed - target) * valid
-            threshold_delta = step_delta.unsqueeze(0).expand_as(self.thresholds)
+            local_observed = continued_counts / active_counts.clamp_min(1.0)
+            valid_global = global_active > 0
+            valid_local = active_counts > 0
+            global_delta = (global_observed - target) * valid_global
+            local_delta = (local_observed - target) * valid_local
+            threshold_delta = self.threshold_lr * (0.8 * global_delta.unsqueeze(0) + 0.2 * local_delta)
         else:
             observed = continued_counts / active_counts.clamp_min(1.0)
             valid_steps = active_counts > 0
@@ -224,8 +228,7 @@ class FAMoLRBranch(nn.Module):
         self.router_weight = nn.Parameter(torch.empty(self.r))
         nn.init.normal_(self.router_weight, mean=0.0, std=0.02)
         if self.use_conflict_router:
-            self.conflict_weight = nn.Parameter(torch.empty(self.r))
-            nn.init.normal_(self.conflict_weight, mean=0.0, std=0.02)
+            self.conflict_weight = nn.Parameter(torch.zeros(self.r))
         else:
             self.conflict_weight = None
         # Per-route learnable bias enables cross-layer depth specialization under global budget
@@ -312,8 +315,12 @@ class FAMoLRBranch(nn.Module):
             latent_f = latent.float()
             logits = (latent_f * self.router_weight.float()).sum(dim=-1) + self.router_bias.float()
             if self.use_conflict_router and self.conflict_weight is not None and is_seq_3d and seq_len > 1:
-                cls_z = latent_f[0:1]  # (1, B, r); CLS self-conflict is identically 0
-                conflict = (latent_f - cls_z).abs()
+                cls_z = latent_f[0:1]  # (1, B, r)
+                raw_conflict = (latent_f[1:] - cls_z).abs()  # (S-1, B, r)
+                # Center per-image across patches so positive = above-average suspicious patch,
+                # negative = consistent background patch (zero DC bias at init and during training).
+                centered_patch_conflict = raw_conflict - raw_conflict.mean(dim=0, keepdim=True)
+                conflict = torch.cat([torch.zeros_like(cls_z), centered_patch_conflict], dim=0)
                 logits = logits + (conflict * self.conflict_weight.float()).sum(dim=-1)
 
             scores = torch.sigmoid(logits)
