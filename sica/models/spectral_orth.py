@@ -24,6 +24,7 @@ Directly operationalizes SICA Section 4.3 (arXiv:2602.06676, Equations 2-8):
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any, Dict, List, Sequence, Tuple
 
 import torch
@@ -37,7 +38,7 @@ class SpectralOrthogonalRegularizer(nn.Module):
         self,
         weight_records: Sequence[Tuple[str, torch.Tensor]],
         top_k: int = 64,
-        eps: float = 1e-8,
+        eps: float = 1e-6,
     ):
         super().__init__()
         if top_k <= 0:
@@ -75,33 +76,41 @@ class SpectralOrthogonalRegularizer(nn.Module):
             zero = torch.tensor(0.0)
             return zero, {"leak_L": 0.0, "leak_R": 0.0, "r_L_est": 1.0, "r_R_est": 1.0}
 
-        total_l = factor_pairs[0][0].new_zeros((), dtype=torch.float32)
-        total_r = factor_pairs[0][0].new_zeros((), dtype=torch.float32)
+        dev_type = factor_pairs[0][0].device.type
+        amp_off = (
+            torch.amp.autocast(device_type=dev_type, enabled=False)
+            if dev_type == "cuda" and hasattr(torch, "amp")
+            else nullcontext()
+        )
 
-        for idx, (a_mat, b_mat) in enumerate(factor_pairs):
-            u_k = getattr(self, f"u_{idx}")
-            v_k = getattr(self, f"v_{idx}")
+        with amp_off:
+            total_l = factor_pairs[0][0].new_zeros((), dtype=torch.float32)
+            total_r = factor_pairs[0][0].new_zeros((), dtype=torch.float32)
 
-            a_f = a_mat.float()
-            b_f = b_mat.float()
+            for idx, (a_mat, b_mat) in enumerate(factor_pairs):
+                u_k = getattr(self, f"u_{idx}").float()
+                v_k = getattr(self, f"v_{idx}").float()
 
-            # Right subspace leakage: ||A V_k||_F^2 / (||A||_F^2 + eps)
-            a_proj = a_f @ v_k
-            a_norm_sq = (a_f * a_f).sum()
-            leak_r = (a_proj * a_proj).sum() / (a_norm_sq + self.eps)
+                a_f = a_mat.float()
+                b_f = b_mat.float()
 
-            # Left subspace leakage: ||U_k^T B||_F^2 / (||B||_F^2 + eps)
-            b_proj = u_k.transpose(0, 1) @ b_f
-            b_norm_sq = (b_f * b_f).sum()
-            leak_l = (b_proj * b_proj).sum() / (b_norm_sq + self.eps)
+                # Right subspace leakage: ||A V_k||_F^2 / max(||A||_F^2, eps)
+                a_proj = a_f @ v_k
+                a_norm_sq = (a_f * a_f).sum().clamp_min(self.eps)
+                leak_r = (a_proj * a_proj).sum() / a_norm_sq
 
-            total_l = total_l + leak_l
-            total_r = total_r + leak_r
+                # Left subspace leakage: ||U_k^T B||_F^2 / max(||B||_F^2, eps)
+                b_proj = u_k.transpose(0, 1) @ b_f
+                b_norm_sq = (b_f * b_f).sum().clamp_min(self.eps)
+                leak_l = (b_proj * b_proj).sum() / b_norm_sq
 
-        n = float(self.num_layers)
-        mean_l = total_l / n
-        mean_r = total_r / n
-        loss = 0.5 * (mean_l + mean_r)
+                total_l = total_l + leak_l
+                total_r = total_r + leak_r
+
+            n = float(self.num_layers)
+            mean_l = total_l / n
+            mean_r = total_r / n
+            loss = 0.5 * (mean_l + mean_r)
 
         l_val = float(mean_l.detach().item())
         r_val = float(mean_r.detach().item())
