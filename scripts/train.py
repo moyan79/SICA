@@ -52,6 +52,13 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--fa-anchor-init", type=float, default=None)
     p.add_argument("--no-fa-global-budget", action="store_true", default=False)
     p.add_argument("--label-smoothing", type=float, default=None)
+    p.add_argument("--use-patch-mil", action="store_true", default=False)
+    p.add_argument("--patch-mil-topk", type=int, default=None)
+    p.add_argument("--patch-mil-attn-dim", type=int, default=None)
+    p.add_argument("--patch-mil-aux-weight", type=float, default=None)
+    p.add_argument("--patch-mil-fusion-init", type=float, default=None)
+    p.add_argument("--patch-mil-depth-weight-init", type=float, default=None)
+    p.add_argument("--patch-mil-dropout", type=float, default=None)
     p.add_argument("--loop-steps", type=int, default=None)
     p.add_argument("--loop-init-gamma", type=float, default=None)
     p.add_argument("--loop-activation", type=str, choices=["gelu", "silu", "relu", "tanh"], default=None)
@@ -139,6 +146,12 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         "fa_deep_groups": args.fa_deep_groups,
         "fa_anchor_init": args.fa_anchor_init,
         "label_smoothing": args.label_smoothing,
+        "patch_mil_topk": args.patch_mil_topk,
+        "patch_mil_attn_dim": args.patch_mil_attn_dim,
+        "patch_mil_aux_weight": args.patch_mil_aux_weight,
+        "patch_mil_fusion_init": args.patch_mil_fusion_init,
+        "patch_mil_depth_weight_init": args.patch_mil_depth_weight_init,
+        "patch_mil_dropout": args.patch_mil_dropout,
         "loop_steps": args.loop_steps,
         "loop_init_gamma": args.loop_init_gamma,
         "loop_activation": args.loop_activation,
@@ -191,6 +204,8 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         merged["fa_spatial_conv"] = False
     if args.no_fa_global_budget:
         merged["fa_global_budget"] = False
+    if args.use_patch_mil:
+        merged["use_patch_mil"] = True
     if args.no_pretrained:
         merged["pretrained"] = False
     if args.no_amp:

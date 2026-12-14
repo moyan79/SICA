@@ -69,7 +69,7 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
         or k.endswith(".step_scale") or k.endswith(".anchor_scale")
         or ".latent_norm." in k or ".spatial_conv." in k
     ]
-    fc_keys = [k for k in sd if k.startswith("fc.")]
+    fc_keys = [k for k in sd if k.startswith("fc.") or k.startswith("patch_mil_head.")]
 
     total_numel = 0
     non_finite_keys = []

@@ -45,9 +45,34 @@ class FAMoLRRoutingState(nn.Module):
         self.max_steps = int(max_steps)
         self.threshold_lr = float(threshold_lr)
         self.global_budget = bool(global_budget)
+        self.collect_patch_depth: bool = False
         self.register_buffer("thresholds", torch.full((0, self.max_steps), 0.5))
         self._routing_counts: Optional[torch.Tensor] = None
         self._depth_counts: Optional[torch.Tensor] = None
+        self._patch_depth_sum: Optional[torch.Tensor] = None
+        self._patch_depth_routes: int = 0
+
+    def reset_patch_depth(self) -> None:
+        self._patch_depth_sum = None
+        self._patch_depth_routes = 0
+
+    def accumulate_patch_depth(self, patch_depth_bn: torch.Tensor) -> None:
+        depth_f = patch_depth_bn.float()
+        if self._patch_depth_sum is None:
+            self._patch_depth_sum = depth_f
+        else:
+            self._patch_depth_sum = self._patch_depth_sum + depth_f
+        self._patch_depth_routes += 1
+
+    def consume_patch_depth(self) -> Optional[torch.Tensor]:
+        if self._patch_depth_sum is None or self._patch_depth_routes <= 0:
+            self._patch_depth_sum = None
+            self._patch_depth_routes = 0
+            return None
+        mean_depth = self._patch_depth_sum / float(self._patch_depth_routes)
+        self._patch_depth_sum = None
+        self._patch_depth_routes = 0
+        return mean_depth
 
     def configure_routes(self, num_routes: int) -> None:
         if num_routes <= 0:
@@ -310,6 +335,8 @@ class FAMoLRBranch(nn.Module):
         steps = self.max_steps if self.training else self.inference_steps
         anchor_coeff = self.anchor_scale.to(dtype=latent.dtype)
         step_coeff = self.step_scale.to(dtype=latent.dtype)
+        collect_depth = self.routing_state.collect_patch_depth and is_seq_3d and seq_len > 1
+        patch_depth_acc: Optional[torch.Tensor] = None
 
         for step in range(steps):
             latent_f = latent.float()
@@ -326,6 +353,11 @@ class FAMoLRBranch(nn.Module):
             scores = torch.sigmoid(logits)
             threshold = self.routing_state.threshold(self.route_index, step)
             continue_mask = active_mask & (scores > threshold)
+
+            if collect_depth:
+                # Smooth differentiable expected recursion depth contribution along active path.
+                step_soft = scores[1:] * active_mask[1:].to(dtype=scores.dtype)
+                patch_depth_acc = step_soft if patch_depth_acc is None else (patch_depth_acc + step_soft)
 
             if self.training:
                 self.routing_state.record_step(
@@ -352,6 +384,9 @@ class FAMoLRBranch(nn.Module):
             gate = (scores * continue_mask.to(dtype=scores.dtype)).to(dtype=latent.dtype).unsqueeze(-1)
             latent = latent + step_coeff * gate * residual
             active_mask = continue_mask
+
+        if collect_depth and patch_depth_acc is not None:
+            self.routing_state.accumulate_patch_depth(patch_depth_acc.transpose(0, 1))
 
         if self.training:
             self.routing_state.record_final_depth(
@@ -382,3 +417,92 @@ class FAMoLRBranch(nn.Module):
         elif self.shared_basis is not None and self.shared_basis.row_mask is not None:
             output = output * self.shared_basis.row_mask.to(dtype=output.dtype).reshape(-1)
         return output
+
+
+class RecursionGuidedPatchMILHead(nn.Module):
+    """Recursion-Guided Top-K Patch MIL Head breaking SICA's single-[CLS] pooling bottleneck.
+
+    Selects the Top-K most suspicious patches using two complementary signals:
+      1. Cross-layer FA-MoLR patch recursion depth (standardized per image across patches),
+      2. Final-layer patch-to-[CLS] angular semantic discrepancy attention.
+
+    Pools those Top-K patches in CLIP's shared semantic space and predicts a local forgery logit
+    that complements the global [CLS] head (`logit = logit_cls + fusion_scale * logit_patch`).
+    """
+
+    def __init__(
+        self,
+        feat_dim: int,
+        num_classes: int = 1,
+        top_k: int = 16,
+        attn_dim: int = 16,
+        depth_weight_init: float = 1.0,
+        fusion_init: float = 0.1,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        if top_k <= 0:
+            raise ValueError(f"patch_mil_topk must be positive, got {top_k}")
+        if attn_dim <= 0:
+            raise ValueError(f"patch_mil_attn_dim must be positive, got {attn_dim}")
+
+        self.feat_dim = int(feat_dim)
+        self.num_classes = int(num_classes)
+        self.top_k = int(top_k)
+        self.attn_dim = int(attn_dim)
+
+        self.diff_norm = nn.LayerNorm(self.feat_dim)
+        self.attn_fc1 = nn.Linear(self.feat_dim, self.attn_dim)
+        self.attn_drop = nn.Dropout(float(dropout))
+        self.attn_fc2 = nn.Linear(self.attn_dim, 1, bias=False)
+        self.depth_weight = nn.Parameter(torch.tensor(float(depth_weight_init)))
+        self.fc_patch = nn.Linear(self.feat_dim, self.num_classes)
+        self.fusion_scale = nn.Parameter(torch.tensor(float(fusion_init)))
+
+        nn.init.normal_(self.attn_fc1.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.attn_fc1.bias)
+        nn.init.normal_(self.attn_fc2.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.fc_patch.weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.fc_patch.bias)
+
+    def forward(
+        self,
+        cls_feat: torch.Tensor,
+        patch_feats: torch.Tensor,
+        patch_depth: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        # Angular semantic discrepancy between each patch and global [CLS]
+        p_unit = F.normalize(patch_feats.float(), dim=-1, eps=1e-6)
+        c_unit = F.normalize(cls_feat.float(), dim=-1, eps=1e-6)
+        diff = (p_unit - c_unit.unsqueeze(1)).to(dtype=patch_feats.dtype)
+
+        h = torch.tanh(self.attn_fc1(self.diff_norm(diff)))
+        h = self.attn_drop(h)
+        attn_logits = self.attn_fc2(h).squeeze(-1).float()  # (B, N)
+
+        if patch_depth is not None:
+            d = patch_depth.float()
+            d_mean = d.mean(dim=1, keepdim=True)
+            d_std = d.std(dim=1, keepdim=True, unbiased=False).clamp_min(1e-4)
+            d_norm = (d - d_mean) / d_std
+            attn_logits = attn_logits + self.depth_weight.float() * d_norm
+        elif self.training:
+            attn_logits = attn_logits + (self.depth_weight.float() * 0.0)
+
+        k = min(self.top_k, patch_feats.shape[1])
+        topk_scores, topk_idx = torch.topk(attn_logits, k=k, dim=1)  # (B, K)
+        topk_weights = F.softmax(topk_scores, dim=1)  # (B, K)
+
+        gather_idx = topk_idx.unsqueeze(-1).expand(-1, -1, self.feat_dim)
+        topk_patches = torch.gather(patch_feats, dim=1, index=gather_idx)  # (B, K, D)
+        pooled_patch = (topk_weights.to(dtype=topk_patches.dtype).unsqueeze(-1) * topk_patches).sum(dim=1)
+        patch_logit = self.fc_patch(pooled_patch)  # (B, num_classes)
+
+        info: dict[str, torch.Tensor] = {
+            "patch_attn_logits": attn_logits,
+            "topk_indices": topk_idx,
+            "topk_weights": topk_weights,
+        }
+        if patch_depth is not None:
+            info["patch_depth"] = patch_depth
+        return patch_logit, info

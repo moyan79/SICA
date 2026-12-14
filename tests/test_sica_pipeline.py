@@ -1037,6 +1037,165 @@ class TestEndToEndSyntheticPipeline(unittest.TestCase):
             loop_pairs = extract_attention_deltas_from_sica_state(loop_sd, lora_alpha=8.0, lora_r=4)
             self.assertEqual(len(loop_pairs), 4)
 
+    def test_fa_molr_patch_mil_head_params_grads_and_roundtrip(self):
+        """Verify RecursionGuidedPatchMILHead param count, closed-loop grads, step=0 fallback, and checkpoint roundtrip."""
+        # 1. Exact ViT-L/14 parameter count check
+        m_large = CLIP_LORA_PURE(
+            name="ViT-L/14",
+            lora_r=8,
+            lora_alpha=16.0,
+            lora_type="fa_molr",
+            molr_max_steps=3,
+            fa_shallow_blocks=8,
+            fa_shallow_groups=8,
+            fa_deep_groups=0,
+            label_smoothing=0.05,
+            use_patch_mil=True,
+            patch_mil_topk=16,
+            patch_mil_attn_dim=16,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        stats = m_large.parameter_summary()
+        self.assertTrue(stats["use_patch_mil"])
+        self.assertEqual(stats["patch_mil_topk"], 16)
+        # FA-MoLR-v3 (1,186,273) + RG-MIL head (LN 1536 + fc1 12304 + fc2 16 + depth_w 1 + fc_patch 769 + fusion 1 = 14,627)
+        self.assertEqual(stats["trainable"], 1_186_273 + 14_627)
+        del m_large
+
+        # 2. Gradient audit & closed-loop patch_map & step=0 fallback on ViT-Tiny-Test
+        torch.manual_seed(42)
+        model = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="fa_molr",
+            molr_max_steps=3,
+            fa_shallow_blocks=1,
+            fa_shallow_groups=1,
+            fa_deep_groups=0,
+            label_smoothing=0.05,
+            use_patch_mil=True,
+            patch_mil_topk=8,
+            patch_mil_attn_dim=8,
+            patch_mil_aux_weight=0.2,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        x = torch.randn(3, 3, 224, 224)
+        y = torch.tensor([0.0, 1.0, 1.0])
+        model.train()
+        out = model(image=x, label=y, return_features=True, return_patch_map=True)
+        self.assertIn("cls_logit", out)
+        self.assertIn("patch_logit", out)
+        self.assertIn("bce_patch", out["visual_loss"])
+        self.assertIn("patch_map", out)
+        n_patches = (224 // 32) ** 2  # ViT-Tiny-Test uses patch_size=32 -> 49 patches
+        self.assertEqual(tuple(out["patch_map"]["patch_depth"].shape), (3, n_patches))
+        self.assertEqual(tuple(out["patch_map"]["patch_logits"].shape), (3, n_patches))
+        self.assertEqual(tuple(out["patch_map"]["topk_indices"].shape), (3, 8))
+
+        out["backward_loss"].backward()
+        missing_grads = []
+        frozen_leaks = []
+        for n, p in model.named_parameters():
+            if p.requires_grad:
+                if p.grad is None or not torch.isfinite(p.grad).all():
+                    missing_grads.append(n)
+            elif p.grad is not None:
+                frozen_leaks.append(n)
+        self.assertEqual(missing_grads, [])
+        self.assertEqual(frozen_leaks, [])
+        # Ensure depth_weight received non-zero gradient from closed-loop MIL supervision
+        self.assertGreater(float(model.patch_mil_head.depth_weight.grad.abs().item()), 0.0)
+        self.assertGreater(float(model.patch_mil_head.fusion_scale.grad.abs().item()), 0.0)
+
+        # Ensure step=0 evaluation works cleanly without patch_depth
+        model.eval()
+        model.set_molr_inference_steps(0)
+        with torch.no_grad():
+            out_s0 = model(image=x, return_patch_map=True)
+        self.assertTrue(torch.isfinite(out_s0["logit"]).all())
+        self.assertNotIn("patch_depth", out_s0["patch_map"])
+        model.set_molr_inference_steps(3)
+
+        # 3. Checkpoint save -> verify -> strict reload roundtrip
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            img_dir = tmp_dir / "imgs"
+            img_dir.mkdir()
+            rows = []
+            for i in range(8):
+                p = img_dir / f"img_{i}.png"
+                arr = np.full((64, 64, 3), 50 + 20 * (i % 2), dtype=np.uint8)
+                Image.fromarray(arr).save(p)
+                rows.append(
+                    {
+                        "path": f"/pfx/img_{i}.png",
+                        "label": i % 2,
+                        "domain": "IMDL",
+                        "mani_type": "real" if i % 2 == 0 else "splicing",
+                    }
+                )
+            man_path = tmp_dir / "train.json"
+            man_path.write_text(json.dumps(rows), encoding="utf-8")
+
+            run_out = tmp_dir / "run_rgmil"
+            cfg = TrainConfig(
+                model_name="ViT-Tiny-Test",
+                lora_r=4,
+                lora_alpha=8.0,
+                lora_type="fa_molr",
+                molr_max_steps=3,
+                fa_shallow_blocks=1,
+                fa_shallow_groups=1,
+                label_smoothing=0.05,
+                use_patch_mil=True,
+                patch_mil_topk=8,
+                patch_mil_attn_dim=8,
+                patch_mil_aux_weight=0.2,
+                tune_mode="lora",
+                pretrained=False,
+                train_manifest=str(man_path),
+                val_manifest=str(man_path),
+                path_prefix_from="/pfx/",
+                path_prefix_to=str(img_dir) + "/",
+                epochs=1,
+                batch_size=4,
+                val_batch_size=4,
+                lr=1e-3,
+                min_lr=1e-4,
+                num_workers=0,
+                use_amp=False,
+                output_dir=str(run_out),
+                log_interval=0,
+            )
+            summary = run_training(cfg)
+            self.assertEqual(summary["status"], "completed")
+            ckpt_path = run_out / "checkpoint-last.pth"
+            audit = verify_checkpoint(ckpt_path)
+            self.assertTrue(audit["passed"])
+
+            reloaded = load_model_from_checkpoint(
+                checkpoint_path=str(ckpt_path),
+                model_name="",
+                lora_r=None,
+                lora_alpha=None,
+                lora_qkv="",
+                lora_apply_out_proj=None,
+                tune_mode="",
+                clip_weight_path="",
+                clip_cache_dir="",
+                pretrained=False,
+                device=torch.device("cpu"),
+            )
+            self.assertTrue(reloaded.use_patch_mil)
+            self.assertIsNotNone(reloaded.patch_mil_head)
+            self.assertTrue(reloaded.molr_routing.collect_patch_depth)
+            with torch.no_grad():
+                logits = reloaded(x)["logit"]
+            self.assertTrue(torch.isfinite(logits).all())
+
 
 if __name__ == "__main__":
     unittest.main()

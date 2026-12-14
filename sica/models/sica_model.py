@@ -32,7 +32,7 @@ from .lora import (
     make_qkv_row_mask,
     parse_qkv_spec,
 )
-from .fa_molr import FAMoLRBranch, FAMoLRRoutingState
+from .fa_molr import FAMoLRBranch, FAMoLRRoutingState, RecursionGuidedPatchMILHead
 from .molr import MoLRBranch, MoLRLinear, MoLRMultiheadAttention, MoLRRoutingState
 
 CHANNELS: Dict[str, int] = {
@@ -87,6 +87,13 @@ class CLIP_LORA_PURE(nn.Module):
         fa_anchor_init: float = 0.5,
         fa_global_budget: bool = True,
         label_smoothing: float = 0.0,
+        use_patch_mil: bool = False,
+        patch_mil_topk: int = 16,
+        patch_mil_attn_dim: int = 16,
+        patch_mil_aux_weight: float = 0.2,
+        patch_mil_fusion_init: float = 0.1,
+        patch_mil_depth_weight_init: float = 1.0,
+        patch_mil_dropout: float = 0.1,
     ):
         super().__init__()
         self.backbone_name = name
@@ -150,6 +157,28 @@ class CLIP_LORA_PURE(nn.Module):
         if not (0.0 <= float(label_smoothing) < 0.5):
             raise ValueError(f"label_smoothing must be in [0.0, 0.5), got {label_smoothing}")
         self.label_smoothing = float(label_smoothing)
+        self.use_patch_mil = bool(use_patch_mil)
+        self.patch_mil_topk = int(patch_mil_topk)
+        self.patch_mil_attn_dim = int(patch_mil_attn_dim)
+        if float(patch_mil_aux_weight) < 0.0:
+            raise ValueError(f"patch_mil_aux_weight must be >= 0, got {patch_mil_aux_weight}")
+        self.patch_mil_aux_weight = float(patch_mil_aux_weight)
+        self.patch_mil_fusion_init = float(patch_mil_fusion_init)
+        self.patch_mil_depth_weight_init = float(patch_mil_depth_weight_init)
+        self.patch_mil_dropout = float(patch_mil_dropout)
+
+        if self.use_patch_mil:
+            self.patch_mil_head: Optional[RecursionGuidedPatchMILHead] = RecursionGuidedPatchMILHead(
+                feat_dim=self.feat_dim,
+                num_classes=self.num_classes,
+                top_k=self.patch_mil_topk,
+                attn_dim=self.patch_mil_attn_dim,
+                depth_weight_init=self.patch_mil_depth_weight_init,
+                fusion_init=self.patch_mil_fusion_init,
+                dropout=self.patch_mil_dropout,
+            )
+        else:
+            self.patch_mil_head = None
 
         if self.lora_type == "molr":
             self.molr_routing: Optional[Union[MoLRRoutingState, FAMoLRRoutingState]] = MoLRRoutingState(
@@ -159,6 +188,7 @@ class CLIP_LORA_PURE(nn.Module):
             self.molr_routing = FAMoLRRoutingState(
                 self.molr_max_steps, self.molr_threshold_lr, global_budget=self.fa_global_budget
             )
+            self.molr_routing.collect_patch_depth = self.use_patch_mil
         else:
             self.molr_routing = None
 
@@ -784,6 +814,8 @@ class CLIP_LORA_PURE(nn.Module):
             self._set_lora_trainable(False)
 
         _set_requires_grad(self.fc, True)
+        if self.patch_mil_head is not None:
+            _set_requires_grad(self.patch_mil_head, True)
 
     def iter_attention_weights(self):
         """Yield (tag, W0_original, delta_W) for every visual attention linear layer."""
@@ -799,14 +831,41 @@ class CLIP_LORA_PURE(nn.Module):
             yield tag, W0, dW
 
     def extract_features(self, image: torch.Tensor) -> torch.Tensor:
+        if isinstance(self.molr_routing, FAMoLRRoutingState):
+            self.molr_routing.reset_patch_depth()
         if self.is_timm:
             feat = self.model.forward_features(image)
             if feat.ndim == 3:
                 feat = feat[:, 0, :]
             elif feat.ndim == 4:
                 feat = feat.mean(dim=(2, 3))
-            return feat
-        return self.model.encode_image(image)
+        else:
+            feat = self.model.encode_image(image)
+        if isinstance(self.molr_routing, FAMoLRRoutingState):
+            self.molr_routing.consume_patch_depth()
+        return feat
+
+    def extract_features_and_tokens(
+        self, image: torch.Tensor
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if isinstance(self.molr_routing, FAMoLRRoutingState):
+            self.molr_routing.reset_patch_depth()
+        if self.is_timm:
+            feat_all = self.model.forward_features(image)
+            if feat_all.ndim == 3:
+                cls_feat, patch_feats = feat_all[:, 0, :], feat_all[:, 1:, :]
+            elif feat_all.ndim == 4:
+                cls_feat, patch_feats = feat_all.mean(dim=(2, 3)), None
+            else:
+                cls_feat, patch_feats = feat_all, None
+        else:
+            cls_feat, patch_feats = self.model.encode_image_tokens(image)
+        patch_depth = (
+            self.molr_routing.consume_patch_depth()
+            if isinstance(self.molr_routing, FAMoLRRoutingState)
+            else None
+        )
+        return cls_feat, patch_feats, patch_depth
 
     def parameter_summary(self) -> Dict[str, Any]:
         total = sum(p.numel() for p in self.parameters())
@@ -823,6 +882,8 @@ class CLIP_LORA_PURE(nn.Module):
             "molr_max_steps": self.molr_max_steps if self.lora_type in {"molr", "fa_molr"} else 0,
             "fa_shallow_blocks": self.fa_shallow_blocks if self.lora_type == "fa_molr" else 0,
             "fa_deep_groups": self.fa_deep_groups if self.lora_type == "fa_molr" else 0,
+            "use_patch_mil": self.use_patch_mil,
+            "patch_mil_topk": self.patch_mil_topk if self.use_patch_mil else 0,
         }
 
     def forward(
@@ -830,19 +891,52 @@ class CLIP_LORA_PURE(nn.Module):
         image: torch.Tensor,
         label: Optional[torch.Tensor] = None,
         return_features: bool = False,
+        return_patch_map: bool = False,
     ) -> Dict[str, Any]:
-        feat = self.extract_features(image)
-        logit = self.fc(feat)
-        if logit.ndim == 2 and logit.shape[1] == 1:
-            logit = logit.squeeze(dim=1)
+        patch_feats: Optional[torch.Tensor] = None
+        patch_depth: Optional[torch.Tensor] = None
+        if self.patch_mil_head is not None:
+            feat, patch_feats, patch_depth = self.extract_features_and_tokens(image)
+        else:
+            feat = self.extract_features(image)
+
+        cls_logit = self.fc(feat)
+        if cls_logit.ndim == 2 and cls_logit.shape[1] == 1:
+            cls_logit = cls_logit.squeeze(dim=1)
+
+        patch_logit: Optional[torch.Tensor] = None
+        patch_info: Optional[Dict[str, torch.Tensor]] = None
+        if self.patch_mil_head is not None and patch_feats is not None:
+            patch_logit_raw, patch_info = self.patch_mil_head(
+                cls_feat=feat,
+                patch_feats=patch_feats,
+                patch_depth=patch_depth,
+            )
+            if patch_logit_raw.ndim == 2 and patch_logit_raw.shape[1] == 1:
+                patch_logit = patch_logit_raw.squeeze(dim=1)
+            else:
+                patch_logit = patch_logit_raw
+            fusion_scale = self.patch_mil_head.fusion_scale.to(dtype=cls_logit.dtype)
+            logit = cls_logit + fusion_scale * patch_logit
+        else:
+            logit = cls_logit
+
         pred_label = torch.sigmoid(logit)
 
         out: Dict[str, Any] = {
             "logit": logit,
             "pred_label": pred_label,
         }
+        if patch_logit is not None:
+            out["cls_logit"] = cls_logit
+            out["patch_logit"] = patch_logit
         if return_features:
             out["features"] = feat
+        if return_patch_map and patch_info is not None and patch_feats is not None:
+            with torch.no_grad():
+                per_patch_logits = self.patch_mil_head.fc_patch(patch_feats).squeeze(-1)
+            patch_info["patch_logits"] = per_patch_logits
+            out["patch_map"] = patch_info
 
         if label is not None:
             y = label.float()
@@ -851,12 +945,19 @@ class CLIP_LORA_PURE(nn.Module):
             else:
                 y_target = y
             bce_main = F.binary_cross_entropy_with_logits(logit, y_target)
-            out["backward_loss"] = bce_main
-            out["loss"] = bce_main
-            out["visual_loss"] = {
+            total_loss = bce_main
+            visual_loss: Dict[str, torch.Tensor] = {
                 "total_loss": bce_main.detach(),
                 "bce_main": bce_main.detach(),
             }
+            if patch_logit is not None and self.patch_mil_aux_weight > 0.0:
+                bce_patch = F.binary_cross_entropy_with_logits(patch_logit, y_target)
+                total_loss = bce_main + self.patch_mil_aux_weight * bce_patch
+                visual_loss["total_loss"] = total_loss.detach()
+                visual_loss["bce_patch"] = bce_patch.detach()
+            out["backward_loss"] = total_loss
+            out["loss"] = total_loss
+            out["visual_loss"] = visual_loss
         else:
             out["visual_loss"] = {}
 

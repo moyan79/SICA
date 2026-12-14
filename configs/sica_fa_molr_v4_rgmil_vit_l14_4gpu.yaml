@@ -1,0 +1,62 @@
+# FA-MoLR-v4 (RG-MIL): FA-MoLR-v3 + Recursion-Guided Top-K Patch MIL Head
+# Breaks SICA's single-[CLS] pooling bottleneck by fusing global [CLS] semantics with local
+# Top-K suspicious patches guided jointly by cross-layer FA-MoLR recursion depth and
+# patch-to-[CLS] angular semantic discrepancy.
+# Trainable params: 1,200,900 (+1.23% vs FA-MoLR-v3, +1.74% vs standard SICA).
+# 4 GPUs x 24 x accum 1 = 96 global batch.
+model_name: ViT-L/14
+num_classes: 1
+lora_r: 8
+lora_alpha: 16.0
+lora_qkv: qkv
+lora_apply_out_proj: true
+lora_type: fa_molr
+molr_max_steps: 3
+molr_threshold_lr: 0.01
+fa_shallow_blocks: 8
+fa_shallow_groups: 8
+fa_deep_groups: 0
+fa_conflict_router: true
+fa_spatial_conv: true
+fa_anchor_init: 0.5
+fa_global_budget: true
+label_smoothing: 0.05
+use_patch_mil: true
+patch_mil_topk: 16
+patch_mil_attn_dim: 16
+patch_mil_aux_weight: 0.2
+patch_mil_fusion_init: 0.1
+patch_mil_depth_weight_init: 1.0
+patch_mil_dropout: 0.1
+tune_mode: lora
+pretrained: true
+
+train_manifest: ${TRAIN_MANIFEST}
+val_manifest: ${VAL_MANIFEST}
+path_prefix_from: ${PATH_PREFIX_FROM}
+path_prefix_to: ${PATH_PREFIX_TO}
+image_size: 224
+norm_type: clip
+domain_mode: unified
+target_domain: ""
+
+epochs: 10
+batch_size: 24
+val_batch_size: 64
+accum_iter: 1
+lr: 1.0e-4
+min_lr: 1.0e-5
+warmup_epochs: 0.0
+weight_decay: 0.05
+betas: [0.9, 0.999]
+max_grad_norm: 0.0
+
+output_dir: ./outputs/sica_fa_molr_v4_rgmil_vit_l14_r8_t3_ls005_4gpu
+seed: 42
+num_workers: 4
+use_amp: true
+val_every: 1
+log_interval: 50
+save_all_epochs: false
+save_epoch0: false
+select_metric: AUC

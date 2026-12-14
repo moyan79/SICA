@@ -270,6 +270,27 @@ class VisionTransformer(nn.Module):
             x = x @ self.proj
         return x
 
+    def forward_tokens(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return CLIP-projected ([CLS], patch_tokens) in the shared semantic space."""
+        x = self.conv1(x)  # [B, width, grid, grid]
+        x = x.reshape(x.shape[0], x.shape[1], -1)  # [B, width, grid^2]
+        x = x.permute(0, 2, 1)  # [B, grid^2, width]
+        cls = self.class_embedding.to(x.dtype) + torch.zeros(
+            x.shape[0], 1, x.shape[-1], dtype=x.dtype, device=x.device
+        )
+        x = torch.cat([cls, x], dim=1)  # [B, grid^2 + 1, width]
+        x = x + self.positional_embedding.to(x.dtype)
+        x = self.ln_pre(x)
+
+        x = x.permute(1, 0, 2)  # NLD -> LND
+        x = self.transformer(x)
+        x = x.permute(1, 0, 2)  # LND -> NLD
+
+        tokens = self.ln_post(x)
+        if self.proj is not None:
+            tokens = tokens @ self.proj
+        return tokens[:, 0, :], tokens[:, 1:, :]
+
 
 class CLIP(nn.Module):
     def __init__(
@@ -334,6 +355,11 @@ class CLIP(nn.Module):
 
     def encode_image(self, image: torch.Tensor) -> torch.Tensor:
         return self.visual(image.type(self.dtype))
+
+    def encode_image_tokens(self, image: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if isinstance(self.visual, VisionTransformer):
+            return self.visual.forward_tokens(image.type(self.dtype))
+        return self.visual(image.type(self.dtype)), None
 
     def encode_text(self, text: torch.Tensor) -> torch.Tensor:
         x = self.token_embedding(text).type(self.dtype)

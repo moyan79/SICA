@@ -65,6 +65,13 @@ class TrainConfig:
     fa_anchor_init: float = 0.5
     fa_global_budget: bool = True
     label_smoothing: float = 0.0
+    use_patch_mil: bool = False
+    patch_mil_topk: int = 16
+    patch_mil_attn_dim: int = 16
+    patch_mil_aux_weight: float = 0.2
+    patch_mil_fusion_init: float = 0.1
+    patch_mil_depth_weight_init: float = 1.0
+    patch_mil_dropout: float = 0.1
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -384,6 +391,13 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         fa_anchor_init=cfg.fa_anchor_init,
         fa_global_budget=cfg.fa_global_budget,
         label_smoothing=cfg.label_smoothing,
+        use_patch_mil=cfg.use_patch_mil,
+        patch_mil_topk=cfg.patch_mil_topk,
+        patch_mil_attn_dim=cfg.patch_mil_attn_dim,
+        patch_mil_aux_weight=cfg.patch_mil_aux_weight,
+        patch_mil_fusion_init=cfg.patch_mil_fusion_init,
+        patch_mil_depth_weight_init=cfg.patch_mil_depth_weight_init,
+        patch_mil_dropout=cfg.patch_mil_dropout,
         tune_mode=cfg.tune_mode,
         clip_weight_path=cfg.clip_weight_path or None,
         clip_cache_dir=cfg.clip_cache_dir or None,
@@ -585,13 +599,24 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
             }
             if routing_summary is not None:
                 row["molr_routing"] = routing_summary
+            if raw_model.patch_mil_head is not None:
+                row["patch_mil"] = {
+                    "fusion_scale": float(raw_model.patch_mil_head.fusion_scale.detach().float().item()),
+                    "depth_weight": float(raw_model.patch_mil_head.depth_weight.detach().float().item()),
+                }
             history.append(row)
 
             if is_main:
+                mil_log = ""
+                if "patch_mil" in row:
+                    mil_log = (
+                        f" | mil_fusion={row['patch_mil']['fusion_scale']:.4f}"
+                        f" mil_depth_w={row['patch_mil']['depth_weight']:.4f}"
+                    )
                 _log(
                     f"Epoch {epoch} done in {ep_time:.1f}s | train_loss={train_loss:.4f} "
                     f"val_ACC={row['val_ACC']} val_AUC={row['val_AUC']} "
-                    f"val_AP={row['val_AP']} val_F1={row['val_F1']}",
+                    f"val_AP={row['val_AP']} val_F1={row['val_F1']}{mil_log}",
                     log_file,
                     is_main,
                 )
