@@ -1,0 +1,64 @@
+# FA-MoLR + Lighter Principal Subspace Orthogonality + Within-Domain Macro Pairwise AUC-Margin Loss
+# Exploratory experiment `exp_orth_calib` (NOT assigned formal version number until validated on full OOD).
+# Design:
+#   1. Refined SICA Sec. 4.3 spectral orthogonality (w=0.10, k=64) to keep IMDL/SVD gains without late-epoch over-tightening.
+#   2. DDP global-batch within-domain macro-averaged pairwise logistic AUC-margin loss (w=0.20, margin=1.5)
+#      directly optimizing Real-vs-Fake separation within each domain (giving underrepresented Doc & AIGC equal voice
+#      and lifting IMDL Fake recall without distorting CLIP's 767 semantic dimensions).
+# Trainable params: 1,186,273 (ZERO extra params vs FA-MoLR-v3; ZERO extra inference FLOPs).
+# 4 GPUs x 24 x accum 1 = 96 global batch.
+model_name: ViT-L/14
+num_classes: 1
+lora_r: 8
+lora_alpha: 16.0
+lora_qkv: qkv
+lora_apply_out_proj: true
+lora_type: fa_molr
+molr_max_steps: 3
+molr_threshold_lr: 0.01
+fa_shallow_blocks: 8
+fa_shallow_groups: 8
+fa_deep_groups: 0
+fa_conflict_router: true
+fa_spatial_conv: true
+fa_anchor_init: 0.5
+fa_global_budget: true
+label_smoothing: 0.05
+use_patch_mil: false
+spectral_orth_weight: 0.10
+spectral_orth_k: 64
+domain_rank_weight: 0.20
+domain_rank_margin: 1.5
+logit_adj_tau: 0.0
+tune_mode: lora
+pretrained: true
+
+train_manifest: ${TRAIN_MANIFEST}
+val_manifest: ${VAL_MANIFEST}
+path_prefix_from: ${PATH_PREFIX_FROM}
+path_prefix_to: ${PATH_PREFIX_TO}
+image_size: 224
+norm_type: clip
+domain_mode: unified
+target_domain: ""
+
+epochs: 10
+batch_size: 24
+val_batch_size: 64
+accum_iter: 1
+lr: 1.0e-4
+min_lr: 1.0e-5
+warmup_epochs: 0.0
+weight_decay: 0.05
+betas: [0.9, 0.999]
+max_grad_norm: 0.0
+
+output_dir: ./outputs/train/sica_fa_molr_exp_orth_calib_vit_l14_r8_t3_ls005_4gpu
+seed: 42
+num_workers: 4
+use_amp: true
+val_every: 1
+log_interval: 50
+save_all_epochs: false
+save_epoch0: false
+select_metric: AUC

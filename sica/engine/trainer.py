@@ -74,6 +74,9 @@ class TrainConfig:
     patch_mil_dropout: float = 0.1
     spectral_orth_weight: float = 0.0
     spectral_orth_k: int = 64
+    domain_rank_weight: float = 0.0
+    domain_rank_margin: float = 1.5
+    logit_adj_tau: float = 0.0
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -321,6 +324,22 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
 
     _log(f"Loaded train_samples={len(train_samples)}, val_samples={len(val_samples)}", log_file, is_main)
 
+    # Compute deterministic domain IDs and per-domain training log-odds (used only if domain calibration is enabled)
+    domain_names = sorted({str(s.get("domain", "Unknown")) for s in train_samples})
+    domain_to_id: Dict[str, int] = {d: i for i, d in enumerate(domain_names)}
+    domain_prior_logit: Dict[str, float] = {}
+    for d in domain_names:
+        n_pos = sum(1 for s in train_samples if str(s.get("domain", "Unknown")) == d and int(s["label"]) == 1)
+        n_neg = sum(1 for s in train_samples if str(s.get("domain", "Unknown")) == d and int(s["label"]) == 0)
+        domain_prior_logit[d] = math.log((n_pos + 1.0) / (n_neg + 1.0))
+    if cfg.domain_rank_weight > 0.0 or cfg.logit_adj_tau != 0.0:
+        _log(
+            f"Domain calibration enabled: rank_w={cfg.domain_rank_weight} margin={cfg.domain_rank_margin} "
+            f"logit_adj_tau={cfg.logit_adj_tau} priors={ {k: round(v, 3) for k, v in domain_prior_logit.items()} }",
+            log_file,
+            is_main,
+        )
+
     train_dataset = OpenMMSecDataset(
         samples=train_samples,
         image_size=cfg.image_size,
@@ -402,6 +421,9 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         patch_mil_dropout=cfg.patch_mil_dropout,
         spectral_orth_weight=cfg.spectral_orth_weight,
         spectral_orth_k=cfg.spectral_orth_k,
+        domain_rank_weight=cfg.domain_rank_weight,
+        domain_rank_margin=cfg.domain_rank_margin,
+        logit_adj_tau=cfg.logit_adj_tau,
         tune_mode=cfg.tune_mode,
         clip_weight_path=cfg.clip_weight_path or None,
         clip_cache_dir=cfg.clip_cache_dir or None,
@@ -521,6 +543,22 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
 
                 images = batch["image"].to(device, non_blocking=True)
                 labels = batch["label"].to(device, non_blocking=True)
+                fwd_kwargs: Dict[str, Any] = {}
+                if cfg.domain_rank_weight > 0.0 or cfg.logit_adj_tau != 0.0:
+                    dom_list = batch.get("domain", [])
+                    if dom_list:
+                        if cfg.domain_rank_weight > 0.0:
+                            fwd_kwargs["domain_ids"] = torch.tensor(
+                                [domain_to_id.get(str(d), 0) for d in dom_list],
+                                dtype=torch.long,
+                                device=device,
+                            )
+                        if cfg.logit_adj_tau != 0.0:
+                            fwd_kwargs["logit_prior_offset"] = torch.tensor(
+                                [domain_prior_logit.get(str(d), 0.0) for d in dom_list],
+                                dtype=torch.float32,
+                                device=device,
+                            )
 
                 sync_ctx = (
                     model.no_sync()
@@ -529,7 +567,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 )
                 with sync_ctx:
                     with _amp_autocast(device, cfg.use_amp):
-                        out = model(image=images, label=labels)
+                        out = model(image=images, label=labels, **fwd_kwargs)
                         loss = out["backward_loss"]
 
                     loss_val = float(loss.detach().float().item())

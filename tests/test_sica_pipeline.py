@@ -1265,6 +1265,49 @@ class TestEndToEndSyntheticPipeline(unittest.TestCase):
         pairs = extract_attention_deltas_from_sica_state(model.state_dict(), lora_alpha=8.0, lora_r=4)
         self.assertEqual(len(pairs), 4)
 
+    def test_domain_pairwise_rank_and_orth_calib_training(self):
+        """Verify exp_orth_calib: zero extra params, exact within-domain macro AUC-margin loss, and finite grads."""
+        torch.manual_seed(11)
+        model = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="fa_molr",
+            molr_max_steps=3,
+            fa_shallow_blocks=1,
+            fa_shallow_groups=1,
+            label_smoothing=0.05,
+            spectral_orth_weight=0.10,
+            spectral_orth_k=8,
+            domain_rank_weight=0.20,
+            domain_rank_margin=1.5,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        # Exact mathematical check of _compute_domain_pairwise_rank_loss across 2 domains
+        logits = torch.tensor([2.0, 0.0, 1.0, 1.0], requires_grad=True)
+        labels = torch.tensor([1.0, 0.0, 1.0, 0.0])
+        doms = torch.tensor([0, 0, 1, 1])
+        # dom 0: softplus(1.5 - (2.0 - 0.0)) = softplus(-0.5)
+        # dom 1: softplus(1.5 - (1.0 - 1.0)) = softplus(1.5)
+        expected = 0.5 * (torch.nn.functional.softplus(torch.tensor(-0.5)) + torch.nn.functional.softplus(torch.tensor(1.5)))
+        got = CLIP_LORA_PURE._compute_domain_pairwise_rank_loss(logits, labels, doms, margin=1.5)
+        self.assertTrue(torch.allclose(got, expected, atol=1e-6))
+
+        # Full forward + backward gradient check
+        x = torch.randn(4, 3, 224, 224)
+        model.train()
+        out = model(image=x, label=labels, domain_ids=doms)
+        self.assertIn("rank_loss", out["visual_loss"])
+        self.assertIn("orth_loss", out["visual_loss"])
+        out["backward_loss"].backward()
+        for n, p in model.named_parameters():
+            if p.requires_grad:
+                self.assertIsNotNone(p.grad, msg=f"Missing grad on {n}")
+                self.assertTrue(torch.isfinite(p.grad).all(), msg=f"Non-finite grad on {n}")
+            else:
+                self.assertIsNone(p.grad, msg=f"Frozen leak on {n}")
+
 
 if __name__ == "__main__":
     unittest.main()

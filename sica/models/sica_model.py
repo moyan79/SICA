@@ -97,6 +97,9 @@ class CLIP_LORA_PURE(nn.Module):
         patch_mil_dropout: float = 0.1,
         spectral_orth_weight: float = 0.0,
         spectral_orth_k: int = 64,
+        domain_rank_weight: float = 0.0,
+        domain_rank_margin: float = 1.5,
+        logit_adj_tau: float = 0.0,
     ):
         super().__init__()
         self.backbone_name = name
@@ -173,6 +176,11 @@ class CLIP_LORA_PURE(nn.Module):
             raise ValueError(f"spectral_orth_weight must be >= 0, got {spectral_orth_weight}")
         self.spectral_orth_weight = float(spectral_orth_weight)
         self.spectral_orth_k = int(spectral_orth_k)
+        if float(domain_rank_weight) < 0.0:
+            raise ValueError(f"domain_rank_weight must be >= 0, got {domain_rank_weight}")
+        self.domain_rank_weight = float(domain_rank_weight)
+        self.domain_rank_margin = float(domain_rank_margin)
+        self.logit_adj_tau = float(logit_adj_tau)
         self.spectral_orth_reg: Optional[SpectralOrthogonalRegularizer] = None
         self._last_orth_stats: Optional[Dict[str, float]] = None
 
@@ -937,7 +945,78 @@ class CLIP_LORA_PURE(nn.Module):
             "patch_mil_topk": self.patch_mil_topk if self.use_patch_mil else 0,
             "spectral_orth_weight": self.spectral_orth_weight,
             "spectral_orth_k": self.spectral_orth_k if self.spectral_orth_weight > 0.0 else 0,
+            "domain_rank_weight": self.domain_rank_weight,
+            "domain_rank_margin": self.domain_rank_margin if self.domain_rank_weight > 0.0 else 0.0,
+            "logit_adj_tau": self.logit_adj_tau,
         }
+
+    @staticmethod
+    def _compute_domain_pairwise_rank_loss(
+        logit: torch.Tensor,
+        y: torch.Tensor,
+        domain_ids: Optional[torch.Tensor],
+        margin: float,
+    ) -> torch.Tensor:
+        """Within-domain macro-averaged pairwise logistic AUC-margin loss.
+
+        In DDP, all-gathers detached remote logits/labels/domains across ranks while keeping
+        exact local autograd gradients on the current rank, ensuring underrepresented domains
+        (e.g., Doc Real) get dense within-domain pairs on virtually every global step.
+        """
+        logit_f = logit.float().reshape(-1)
+        y_f = y.float().reshape(-1)
+        dom_t = domain_ids.long().reshape(-1) if domain_ids is not None else None
+
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            world_size = torch.distributed.get_world_size()
+            if world_size > 1:
+                rank = torch.distributed.get_rank()
+                gathered_logits = [torch.zeros_like(logit_f) for _ in range(world_size)]
+                gathered_y = [torch.zeros_like(y_f) for _ in range(world_size)]
+                torch.distributed.all_gather(gathered_logits, logit_f.detach())
+                torch.distributed.all_gather(gathered_y, y_f.detach())
+                # Keep autograd graph strictly on local rank's slice
+                gathered_logits[rank] = logit_f
+                all_logits = torch.cat(gathered_logits, dim=0)
+                all_y = torch.cat(gathered_y, dim=0)
+                if dom_t is not None:
+                    gathered_dom = [torch.zeros_like(dom_t) for _ in range(world_size)]
+                    torch.distributed.all_gather(gathered_dom, dom_t.detach())
+                    all_dom: Optional[torch.Tensor] = torch.cat(gathered_dom, dim=0)
+                else:
+                    all_dom = None
+                # Scale by world_size so per-rank gradient matches mean over global batch
+                grad_scale = float(world_size)
+            else:
+                all_logits, all_y, all_dom, grad_scale = logit_f, y_f, dom_t, 1.0
+        else:
+            all_logits, all_y, all_dom, grad_scale = logit_f, y_f, dom_t, 1.0
+
+        per_dom_losses: List[torch.Tensor] = []
+        if all_dom is not None:
+            for d in torch.unique(all_dom):
+                d_mask = all_dom == d
+                pos = all_logits[d_mask & (all_y > 0.5)]
+                neg = all_logits[d_mask & (all_y <= 0.5)]
+                if pos.numel() > 0 and neg.numel() > 0:
+                    diff = pos.unsqueeze(1) - neg.unsqueeze(0)
+                    per_dom_losses.append(F.softplus(float(margin) - diff).mean())
+
+        if per_dom_losses:
+            rank_loss = torch.stack(per_dom_losses).mean()
+        else:
+            pos = all_logits[all_y > 0.5]
+            neg = all_logits[all_y <= 0.5]
+            if pos.numel() > 0 and neg.numel() > 0:
+                diff = pos.unsqueeze(1) - neg.unsqueeze(0)
+                rank_loss = F.softplus(float(margin) - diff).mean()
+            else:
+                rank_loss = logit_f.sum() * 0.0
+
+        # Preserve exact loss value while correcting gradient scale across DDP ranks
+        if grad_scale != 1.0:
+            rank_loss = rank_loss * grad_scale + rank_loss.detach() * (1.0 - grad_scale)
+        return rank_loss
 
     def forward(
         self,
@@ -945,6 +1024,8 @@ class CLIP_LORA_PURE(nn.Module):
         label: Optional[torch.Tensor] = None,
         return_features: bool = False,
         return_patch_map: bool = False,
+        domain_ids: Optional[torch.Tensor] = None,
+        logit_prior_offset: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         patch_feats: Optional[torch.Tensor] = None
         patch_depth: Optional[torch.Tensor] = None
@@ -997,7 +1078,12 @@ class CLIP_LORA_PURE(nn.Module):
                 y_target = y * (1.0 - self.label_smoothing) + 0.5 * self.label_smoothing
             else:
                 y_target = y
-            bce_main = F.binary_cross_entropy_with_logits(logit, y_target)
+            bce_logit = logit
+            if self.training and self.logit_adj_tau != 0.0 and logit_prior_offset is not None:
+                bce_logit = logit + self.logit_adj_tau * logit_prior_offset.to(
+                    dtype=logit.dtype, device=logit.device
+                )
+            bce_main = F.binary_cross_entropy_with_logits(bce_logit, y_target)
             total_loss = bce_main
             visual_loss: Dict[str, torch.Tensor] = {
                 "total_loss": bce_main.detach(),
@@ -1007,6 +1093,15 @@ class CLIP_LORA_PURE(nn.Module):
                 bce_patch = F.binary_cross_entropy_with_logits(patch_logit, y_target)
                 total_loss = total_loss + self.patch_mil_aux_weight * bce_patch
                 visual_loss["bce_patch"] = bce_patch.detach()
+            if self.training and self.domain_rank_weight > 0.0:
+                rank_loss = self._compute_domain_pairwise_rank_loss(
+                    logit=logit,
+                    y=y,
+                    domain_ids=domain_ids,
+                    margin=self.domain_rank_margin,
+                )
+                total_loss = total_loss + self.domain_rank_weight * rank_loss.to(dtype=total_loss.dtype)
+                visual_loss["rank_loss"] = rank_loss.detach()
             if (
                 self.spectral_orth_reg is not None
                 and self.spectral_orth_weight > 0.0

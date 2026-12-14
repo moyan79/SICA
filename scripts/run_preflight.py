@@ -49,6 +49,9 @@ def main() -> None:
     p.add_argument("--patch-mil-dropout", type=float, default=0.1)
     p.add_argument("--spectral-orth-weight", type=float, default=0.0)
     p.add_argument("--spectral-orth-k", type=int, default=64)
+    p.add_argument("--domain-rank-weight", type=float, default=0.0)
+    p.add_argument("--domain-rank-margin", type=float, default=1.5)
+    p.add_argument("--logit-adj-tau", type=float, default=0.0)
     p.add_argument("--loop-steps", type=int, default=3)
     p.add_argument("--loop-init-gamma", type=float, default=0.1)
     p.add_argument("--loop-activation", default="gelu", choices=["gelu", "silu", "relu", "tanh"])
@@ -94,6 +97,9 @@ def main() -> None:
         patch_mil_dropout=args.patch_mil_dropout,
         spectral_orth_weight=args.spectral_orth_weight,
         spectral_orth_k=args.spectral_orth_k,
+        domain_rank_weight=args.domain_rank_weight,
+        domain_rank_margin=args.domain_rank_margin,
+        logit_adj_tau=args.logit_adj_tau,
         loop_steps=args.loop_steps,
         loop_init_gamma=args.loop_init_gamma,
         loop_activation=args.loop_activation,
@@ -117,8 +123,13 @@ def main() -> None:
     amp_ctx = torch.amp.autocast(device_type="cuda", enabled=True) if use_amp else nullcontext()
 
     model.train()
+    fwd_kwargs = {}
+    if args.domain_rank_weight > 0.0:
+        fwd_kwargs["domain_ids"] = torch.arange(args.batch_size, device=device) % 4
+    if args.logit_adj_tau != 0.0:
+        fwd_kwargs["logit_prior_offset"] = torch.zeros(args.batch_size, device=device)
     with amp_ctx:
-        out = model(image=x, label=y, return_features=True)
+        out = model(image=x, label=y, return_features=True, **fwd_kwargs)
         loss = out["backward_loss"]
 
     loss.backward()
