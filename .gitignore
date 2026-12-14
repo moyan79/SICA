@@ -12,6 +12,10 @@ venv/
 env.sh
 .env
 
+# Local handoff documents (NEVER commit to Git)
+*交接文档*.md
+sica交接文档.md
+
 # Large artifacts, datasets, weights, outputs (NEVER commit to Git)
 /outputs/
 /weights/
