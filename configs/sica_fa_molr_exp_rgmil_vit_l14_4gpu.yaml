@@ -1,4 +1,4 @@
-# FA-MoLR-v4 (RG-MIL): FA-MoLR-v3 + Recursion-Guided Top-K Patch MIL Head
+# FA-MoLR + RG-MIL (Exploratory): FA-MoLR-v3 + Recursion-Guided Top-K Patch MIL Head
 # Breaks SICA's single-[CLS] pooling bottleneck by fusing global [CLS] semantics with local
 # Top-K suspicious patches guided jointly by cross-layer FA-MoLR recursion depth and
 # patch-to-[CLS] angular semantic discrepancy.
@@ -51,7 +51,7 @@ weight_decay: 0.05
 betas: [0.9, 0.999]
 max_grad_norm: 0.0
 
-output_dir: ./outputs/sica_fa_molr_v4_rgmil_vit_l14_r8_t3_ls005_4gpu
+output_dir: ./outputs/train/sica_fa_molr_exp_rgmil_vit_l14_r8_t3_ls005_4gpu
 seed: 42
 num_workers: 4
 use_amp: true
