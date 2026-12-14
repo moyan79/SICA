@@ -39,6 +39,7 @@ def main() -> None:
     p.add_argument("--no-fa-spatial-conv", action="store_true", default=False)
     p.add_argument("--fa-anchor-init", type=float, default=0.5)
     p.add_argument("--no-fa-global-budget", action="store_true", default=False)
+    p.add_argument("--label-smoothing", type=float, default=0.0)
     p.add_argument("--loop-steps", type=int, default=3)
     p.add_argument("--loop-init-gamma", type=float, default=0.1)
     p.add_argument("--loop-activation", default="gelu", choices=["gelu", "silu", "relu", "tanh"])
@@ -74,6 +75,7 @@ def main() -> None:
         fa_spatial_conv=not args.no_fa_spatial_conv,
         fa_anchor_init=args.fa_anchor_init,
         fa_global_budget=not args.no_fa_global_budget,
+        label_smoothing=args.label_smoothing,
         loop_steps=args.loop_steps,
         loop_init_gamma=args.loop_init_gamma,
         loop_activation=args.loop_activation,

@@ -86,6 +86,7 @@ class CLIP_LORA_PURE(nn.Module):
         fa_spatial_conv: bool = True,
         fa_anchor_init: float = 0.5,
         fa_global_budget: bool = True,
+        label_smoothing: float = 0.0,
     ):
         super().__init__()
         self.backbone_name = name
@@ -146,6 +147,9 @@ class CLIP_LORA_PURE(nn.Module):
         self.fa_spatial_conv = bool(fa_spatial_conv)
         self.fa_anchor_init = float(fa_anchor_init)
         self.fa_global_budget = bool(fa_global_budget)
+        if not (0.0 <= float(label_smoothing) < 0.5):
+            raise ValueError(f"label_smoothing must be in [0.0, 0.5), got {label_smoothing}")
+        self.label_smoothing = float(label_smoothing)
 
         if self.lora_type == "molr":
             self.molr_routing: Optional[Union[MoLRRoutingState, FAMoLRRoutingState]] = MoLRRoutingState(
@@ -842,7 +846,11 @@ class CLIP_LORA_PURE(nn.Module):
 
         if label is not None:
             y = label.float()
-            bce_main = F.binary_cross_entropy_with_logits(logit, y)
+            if self.training and self.label_smoothing > 0.0:
+                y_target = y * (1.0 - self.label_smoothing) + 0.5 * self.label_smoothing
+            else:
+                y_target = y
+            bce_main = F.binary_cross_entropy_with_logits(logit, y_target)
             out["backward_loss"] = bce_main
             out["loss"] = bce_main
             out["visual_loss"] = {

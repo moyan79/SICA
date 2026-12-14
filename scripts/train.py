@@ -51,6 +51,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--no-fa-spatial-conv", action="store_true", default=False)
     p.add_argument("--fa-anchor-init", type=float, default=None)
     p.add_argument("--no-fa-global-budget", action="store_true", default=False)
+    p.add_argument("--label-smoothing", type=float, default=None)
     p.add_argument("--loop-steps", type=int, default=None)
     p.add_argument("--loop-init-gamma", type=float, default=None)
     p.add_argument("--loop-activation", type=str, choices=["gelu", "silu", "relu", "tanh"], default=None)
@@ -137,6 +138,7 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         "fa_shallow_groups": args.fa_shallow_groups,
         "fa_deep_groups": args.fa_deep_groups,
         "fa_anchor_init": args.fa_anchor_init,
+        "label_smoothing": args.label_smoothing,
         "loop_steps": args.loop_steps,
         "loop_init_gamma": args.loop_init_gamma,
         "loop_activation": args.loop_activation,

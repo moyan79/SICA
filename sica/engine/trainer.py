@@ -64,6 +64,7 @@ class TrainConfig:
     fa_spatial_conv: bool = True
     fa_anchor_init: float = 0.5
     fa_global_budget: bool = True
+    label_smoothing: float = 0.0
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -382,6 +383,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         fa_spatial_conv=cfg.fa_spatial_conv,
         fa_anchor_init=cfg.fa_anchor_init,
         fa_global_budget=cfg.fa_global_budget,
+        label_smoothing=cfg.label_smoothing,
         tune_mode=cfg.tune_mode,
         clip_weight_path=cfg.clip_weight_path or None,
         clip_cache_dir=cfg.clip_cache_dir or None,

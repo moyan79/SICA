@@ -723,15 +723,21 @@ class TestSICAModelAndLoRA(unittest.TestCase):
         layers = list(model.iter_attention_weights())
         self.assertEqual(len(layers), 4)
 
-        # Compact mode (stage-shared deep bases) + all-halt DDP gradient safety
+        # Compact mode (stage-shared deep bases, T=3, label_smoothing=0.05) + all-halt DDP gradient safety
         compact = CLIP_LORA_PURE(
             name="ViT-Tiny-Test", lora_r=4, lora_alpha=8.0, lora_type="fa_molr",
-            molr_max_steps=2, molr_threshold_lr=0.01,
+            molr_max_steps=3, molr_threshold_lr=0.01,
             fa_shallow_blocks=1, fa_shallow_groups=1, fa_deep_groups=1,
+            label_smoothing=0.05,
             tune_mode="lora", pretrained=False,
         )
-        compact.molr_routing.thresholds.fill_(1.0)
+        compact.eval()
+        with torch.no_grad():
+            loss_eval = compact(images, labels)["loss"]
         compact.train()
+        loss_train = compact(images, labels)["backward_loss"]
+        self.assertFalse(torch.allclose(loss_eval, loss_train))
+        compact.molr_routing.thresholds.fill_(1.0)
         compact(images, labels)["backward_loss"].backward()
         for p in compact.parameters():
             if p.requires_grad:
