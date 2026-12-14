@@ -72,6 +72,8 @@ class TrainConfig:
     patch_mil_fusion_init: float = 0.1
     patch_mil_depth_weight_init: float = 1.0
     patch_mil_dropout: float = 0.1
+    spectral_orth_weight: float = 0.0
+    spectral_orth_k: int = 64
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -398,6 +400,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         patch_mil_fusion_init=cfg.patch_mil_fusion_init,
         patch_mil_depth_weight_init=cfg.patch_mil_depth_weight_init,
         patch_mil_dropout=cfg.patch_mil_dropout,
+        spectral_orth_weight=cfg.spectral_orth_weight,
+        spectral_orth_k=cfg.spectral_orth_k,
         tune_mode=cfg.tune_mode,
         clip_weight_path=cfg.clip_weight_path or None,
         clip_cache_dir=cfg.clip_cache_dir or None,
@@ -604,6 +608,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     "fusion_scale": float(raw_model.patch_mil_head.fusion_scale.detach().float().item()),
                     "depth_weight": float(raw_model.patch_mil_head.depth_weight.detach().float().item()),
                 }
+            if raw_model._last_orth_stats is not None:
+                row["spectral_orth"] = dict(raw_model._last_orth_stats)
             history.append(row)
 
             if is_main:
@@ -613,10 +619,16 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                         f" | mil_fusion={row['patch_mil']['fusion_scale']:.4f}"
                         f" mil_depth_w={row['patch_mil']['depth_weight']:.4f}"
                     )
+                orth_log = ""
+                if "spectral_orth" in row:
+                    orth_log = (
+                        f" | orth_rL={row['spectral_orth']['r_L_est']:.4f}"
+                        f" orth_rR={row['spectral_orth']['r_R_est']:.4f}"
+                    )
                 _log(
                     f"Epoch {epoch} done in {ep_time:.1f}s | train_loss={train_loss:.4f} "
                     f"val_ACC={row['val_ACC']} val_AUC={row['val_AUC']} "
-                    f"val_AP={row['val_AP']} val_F1={row['val_F1']}{mil_log}",
+                    f"val_AP={row['val_AP']} val_F1={row['val_F1']}{mil_log}{orth_log}",
                     log_file,
                     is_main,
                 )

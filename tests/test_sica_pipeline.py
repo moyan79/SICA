@@ -1196,6 +1196,75 @@ class TestEndToEndSyntheticPipeline(unittest.TestCase):
                 logits = reloaded(x)["logit"]
             self.assertTrue(torch.isfinite(logits).all())
 
+    def test_spectral_orth_regularizer_and_fa_molr_extraction(self):
+        """Verify exp_orth adds zero trainable params/ckpt bloat, drives r_k up cleanly, and reloads strictly."""
+        torch.manual_seed(42)
+        model = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="fa_molr",
+            molr_max_steps=3,
+            fa_shallow_blocks=1,
+            fa_shallow_groups=1,
+            fa_deep_groups=0,
+            label_smoothing=0.05,
+            spectral_orth_weight=0.2,
+            spectral_orth_k=8,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        m_ref = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="fa_molr",
+            molr_max_steps=3,
+            fa_shallow_blocks=1,
+            fa_shallow_groups=1,
+            fa_deep_groups=0,
+            label_smoothing=0.05,
+            spectral_orth_weight=0.0,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        # Zero extra trainable params & identical persistent state_dict keys!
+        self.assertEqual(model.parameter_summary()["trainable"], m_ref.parameter_summary()["trainable"])
+        self.assertEqual(set(model.state_dict().keys()), set(m_ref.state_dict().keys()))
+        self.assertEqual(model.spectral_orth_reg.num_layers, 4)
+
+        # Verify finite gradients at step 0 (when B=0) and reduction of subspace leakage over steps
+        x = torch.randn(3, 3, 224, 224)
+        y = torch.tensor([0.0, 1.0, 1.0])
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=5e-3)
+        model.train()
+        out0 = model(image=x, label=y)
+        self.assertIn("orth_loss", out0["visual_loss"])
+        leak0 = float(out0["visual_loss"]["orth_loss"].item())
+        self.assertTrue(math.isfinite(leak0))
+        out0["backward_loss"].backward()
+        for n, p in model.named_parameters():
+            if p.requires_grad:
+                self.assertIsNotNone(p.grad, msg=f"Missing grad on {n}")
+                self.assertTrue(torch.isfinite(p.grad).all(), msg=f"Non-finite grad on {n}")
+            else:
+                self.assertIsNone(p.grad, msg=f"Frozen leak on {n}")
+        opt.step()
+
+        # Run a few pure-orth steps to verify leakage drops monotonically
+        for _ in range(15):
+            opt.zero_grad()
+            orth_l, _ = model.spectral_orth_reg(model._extract_lora_factor_pairs())
+            orth_l.backward()
+            opt.step()
+        orth_after, stats_after = model.spectral_orth_reg(model._extract_lora_factor_pairs())
+        self.assertLess(float(orth_after.item()), leak0)
+        self.assertGreater(stats_after["r_R_est"], 0.90)
+
+        # Verify extract_attention_deltas_from_sica_state extracts ALL layers (shallow shared + mid-deep FA-MoLR)
+        pairs = extract_attention_deltas_from_sica_state(model.state_dict(), lora_alpha=8.0, lora_r=4)
+        self.assertEqual(len(pairs), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,7 @@ from .lora import (
 )
 from .fa_molr import FAMoLRBranch, FAMoLRRoutingState, RecursionGuidedPatchMILHead
 from .molr import MoLRBranch, MoLRLinear, MoLRMultiheadAttention, MoLRRoutingState
+from .spectral_orth import SpectralOrthogonalRegularizer
 
 CHANNELS: Dict[str, int] = {
     "RN50": 1024,
@@ -94,6 +95,8 @@ class CLIP_LORA_PURE(nn.Module):
         patch_mil_fusion_init: float = 0.1,
         patch_mil_depth_weight_init: float = 1.0,
         patch_mil_dropout: float = 0.1,
+        spectral_orth_weight: float = 0.0,
+        spectral_orth_k: int = 64,
     ):
         super().__init__()
         self.backbone_name = name
@@ -166,6 +169,12 @@ class CLIP_LORA_PURE(nn.Module):
         self.patch_mil_fusion_init = float(patch_mil_fusion_init)
         self.patch_mil_depth_weight_init = float(patch_mil_depth_weight_init)
         self.patch_mil_dropout = float(patch_mil_dropout)
+        if float(spectral_orth_weight) < 0.0:
+            raise ValueError(f"spectral_orth_weight must be >= 0, got {spectral_orth_weight}")
+        self.spectral_orth_weight = float(spectral_orth_weight)
+        self.spectral_orth_k = int(spectral_orth_k)
+        self.spectral_orth_reg: Optional[SpectralOrthogonalRegularizer] = None
+        self._last_orth_stats: Optional[Dict[str, float]] = None
 
         if self.use_patch_mil:
             self.patch_mil_head: Optional[RecursionGuidedPatchMILHead] = RecursionGuidedPatchMILHead(
@@ -218,6 +227,9 @@ class CLIP_LORA_PURE(nn.Module):
 
         self.tune_mode: str = ""
         self.set_tune_mode(tune_mode)
+
+        if self.spectral_orth_weight > 0.0 and len(self._lora_records) > 0:
+            self._init_spectral_orth_regularizer()
 
     def _find_transformer_blocks(self) -> Optional[nn.ModuleList | nn.Sequential]:
         if hasattr(self.model, "visual"):
@@ -817,6 +829,45 @@ class CLIP_LORA_PURE(nn.Module):
         if self.patch_mil_head is not None:
             _set_requires_grad(self.patch_mil_head, True)
 
+    def _init_spectral_orth_regularizer(self) -> None:
+        weight_records: List[Tuple[str, torch.Tensor]] = []
+        for tag, mod, attr, lp in self._lora_records:
+            if isinstance(lp, (LoRAParametrization, LayerLoopedLoRAParametrization)):
+                w0 = getattr(mod.parametrizations, attr).original
+            else:
+                w0 = getattr(mod, attr)
+            weight_records.append((tag, w0))
+        self.spectral_orth_reg = SpectralOrthogonalRegularizer(
+            weight_records=weight_records,
+            top_k=self.spectral_orth_k,
+        )
+
+    def _extract_lora_factor_pairs(self) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+        pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        for _tag, _mod, _attr, lp in self._lora_records:
+            if isinstance(lp, LayerLoopedLoRAParametrization):
+                a_mat = lp.basis.A
+                b_mat = lp.basis.B
+                if lp.layer_scale is not None:
+                    a_mat = lp.layer_scale.to(dtype=a_mat.dtype, device=a_mat.device).view(-1, 1) * a_mat
+                if lp.basis.row_mask is not None:
+                    b_mat = b_mat * lp.basis.row_mask.to(dtype=b_mat.dtype, device=b_mat.device).view(-1, 1)
+            elif isinstance(lp, FAMoLRBranch):
+                a_mat, b_mat = lp._get_AB()
+                if lp.layer_scale is not None:
+                    a_mat = lp.layer_scale.to(dtype=a_mat.dtype, device=a_mat.device).view(-1, 1) * a_mat
+                if lp.row_mask is not None:
+                    b_mat = b_mat * lp.row_mask.to(dtype=b_mat.dtype, device=b_mat.device).view(-1, 1)
+                elif lp.shared_basis is not None and lp.shared_basis.row_mask is not None:
+                    b_mat = b_mat * lp.shared_basis.row_mask.to(dtype=b_mat.dtype, device=b_mat.device).view(-1, 1)
+            else:
+                a_mat = lp.A
+                b_mat = lp.B
+                if getattr(lp, "row_mask", None) is not None:
+                    b_mat = b_mat * lp.row_mask.to(dtype=b_mat.dtype, device=b_mat.device).view(-1, 1)
+            pairs.append((a_mat, b_mat))
+        return pairs
+
     def iter_attention_weights(self):
         """Yield (tag, W0_original, delta_W) for every visual attention linear layer."""
         for tag, mod, attr, lp in self._lora_records:
@@ -884,6 +935,8 @@ class CLIP_LORA_PURE(nn.Module):
             "fa_deep_groups": self.fa_deep_groups if self.lora_type == "fa_molr" else 0,
             "use_patch_mil": self.use_patch_mil,
             "patch_mil_topk": self.patch_mil_topk if self.use_patch_mil else 0,
+            "spectral_orth_weight": self.spectral_orth_weight,
+            "spectral_orth_k": self.spectral_orth_k if self.spectral_orth_weight > 0.0 else 0,
         }
 
     def forward(
@@ -952,9 +1005,19 @@ class CLIP_LORA_PURE(nn.Module):
             }
             if patch_logit is not None and self.patch_mil_aux_weight > 0.0:
                 bce_patch = F.binary_cross_entropy_with_logits(patch_logit, y_target)
-                total_loss = bce_main + self.patch_mil_aux_weight * bce_patch
-                visual_loss["total_loss"] = total_loss.detach()
+                total_loss = total_loss + self.patch_mil_aux_weight * bce_patch
                 visual_loss["bce_patch"] = bce_patch.detach()
+            if (
+                self.spectral_orth_reg is not None
+                and self.spectral_orth_weight > 0.0
+                and self.training
+                and self.tune_mode == "lora"
+            ):
+                orth_loss, orth_stats = self.spectral_orth_reg(self._extract_lora_factor_pairs())
+                self._last_orth_stats = orth_stats
+                total_loss = total_loss + self.spectral_orth_weight * orth_loss.to(dtype=total_loss.dtype)
+                visual_loss["orth_loss"] = orth_loss.detach()
+            visual_loss["total_loss"] = total_loss.detach()
             out["backward_loss"] = total_loss
             out["loss"] = total_loss
             out["visual_loss"] = visual_loss

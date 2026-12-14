@@ -47,6 +47,8 @@ def main() -> None:
     p.add_argument("--patch-mil-fusion-init", type=float, default=0.1)
     p.add_argument("--patch-mil-depth-weight-init", type=float, default=1.0)
     p.add_argument("--patch-mil-dropout", type=float, default=0.1)
+    p.add_argument("--spectral-orth-weight", type=float, default=0.0)
+    p.add_argument("--spectral-orth-k", type=int, default=64)
     p.add_argument("--loop-steps", type=int, default=3)
     p.add_argument("--loop-init-gamma", type=float, default=0.1)
     p.add_argument("--loop-activation", default="gelu", choices=["gelu", "silu", "relu", "tanh"])
@@ -90,6 +92,8 @@ def main() -> None:
         patch_mil_fusion_init=args.patch_mil_fusion_init,
         patch_mil_depth_weight_init=args.patch_mil_depth_weight_init,
         patch_mil_dropout=args.patch_mil_dropout,
+        spectral_orth_weight=args.spectral_orth_weight,
+        spectral_orth_k=args.spectral_orth_k,
         loop_steps=args.loop_steps,
         loop_init_gamma=args.loop_init_gamma,
         loop_activation=args.loop_activation,

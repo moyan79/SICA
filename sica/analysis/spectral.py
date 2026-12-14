@@ -114,24 +114,64 @@ def extract_attention_deltas_from_sica_state(
     pairs: List[Tuple[str, torch.Tensor, torch.Tensor]] = []
 
     for key, orig_w in state_dict.items():
-        # Case 1: standard LoRA parametrization (*.parametrizations.<attr>.original)
+        # Case 1: standard LoRA or shallow shared-basis parametrization (*.parametrizations.<attr>.original)
         if key.endswith(".original") and ".parametrizations." in key:
             prefix = key[: -len(".original")]
             key_A = f"{prefix}.0.A"
             key_B = f"{prefix}.0.B"
-            if key_A not in state_dict or key_B not in state_dict:
+            if key_A in state_dict and key_B in state_dict:
+                A = state_dict[key_A].detach().float()
+                B = state_dict[key_B].detach().float()
+                r_actual = int(A.shape[0])
+                scale = float(lora_alpha) / float(r_actual) if r_actual > 0 else scaling
+                dW = (B @ A) * scale
+                mask_key = f"{prefix}.0.row_mask"
+                if mask_key in state_dict and state_dict[mask_key] is not None:
+                    dW = dW * state_dict[mask_key].detach().float()
+                pairs.append((prefix, orig_w.detach().float(), dW))
                 continue
 
-            A = state_dict[key_A].detach().float()
-            B = state_dict[key_B].detach().float()
-            r_actual = int(A.shape[0])
-            scale = float(lora_alpha) / float(r_actual) if r_actual > 0 else scaling
-            dW = (B @ A) * scale
-            mask_key = f"{prefix}.0.row_mask"
-            if mask_key in state_dict and state_dict[mask_key] is not None:
-                dW = dW * state_dict[mask_key].detach().float()
-
-            pairs.append((prefix, orig_w.detach().float(), dW))
+            # Case 1b: LayerLoopedLoRAParametrization backed by shared_lora_bases
+            # Extract block index & projection type from key (e.g. ...resblocks.0.attn.parametrizations.in_proj_weight.original)
+            if ".resblocks." in key:
+                try:
+                    blk_idx = int(key.split(".resblocks.")[1].split(".")[0])
+                except ValueError:
+                    continue
+                is_out = ".out_proj." in key
+                proj_tag = "out_proj" if is_out else "in_proj"
+                # Count shallow groups from shared_lora_bases keys
+                shallow_keys = sorted(
+                    k for k in state_dict if k.startswith("shared_lora_bases.shallow_g") and k.endswith(f"_{proj_tag}.A")
+                )
+                if shallow_keys:
+                    n_groups = len(shallow_keys)
+                    # Determine number of shallow blocks by counting parametrized resblocks of this proj
+                    shallow_blks = sorted(
+                        {
+                            int(k.split(".resblocks.")[1].split(".")[0])
+                            for k in state_dict
+                            if ".resblocks." in k
+                            and k.endswith(".original")
+                            and (".out_proj." in k) == is_out
+                        }
+                    )
+                    n_shallow = max(len(shallow_blks), 1)
+                    sg = (blk_idx * n_groups) // n_shallow
+                    b_pfx = f"shared_lora_bases.shallow_g{sg}_{proj_tag}"
+                    if f"{b_pfx}.A" in state_dict and f"{b_pfx}.B" in state_dict:
+                        A = state_dict[f"{b_pfx}.A"].detach().float()
+                        B = state_dict[f"{b_pfx}.B"].detach().float()
+                        ls_key = f"{prefix}.0.layer_scale"
+                        if ls_key in state_dict:
+                            A = state_dict[ls_key].detach().float().view(-1, 1) * A
+                        r_actual = int(A.shape[0])
+                        scale = float(lora_alpha) / float(r_actual) if r_actual > 0 else scaling
+                        dW = (B @ A) * scale
+                        if f"{b_pfx}.row_mask" in state_dict:
+                            dW = dW * state_dict[f"{b_pfx}.row_mask"].detach().float().view(-1, 1)
+                        pairs.append((prefix, orig_w.detach().float(), dW))
+                        continue
             continue
 
         # Case 2: Plan A State-Looped LoRA (base_attn + in_proj_lora/out_proj_lora)
