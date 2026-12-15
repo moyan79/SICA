@@ -103,6 +103,11 @@ def load_model_from_checkpoint(
         patch_mil_dropout=float(cfg.get("patch_mil_dropout", 0.1)),
         use_multilayer_cls=bool(cfg.get("use_multilayer_cls", False)),
         multilayer_cls_dropout=float(cfg.get("multilayer_cls_dropout", 0.1)),
+        hydra_experts=int(cfg.get("hydra_experts", 4)),
+        hydra_shallow_blocks=int(cfg.get("hydra_shallow_blocks", 8)),
+        hydra_balance_weight=float(cfg.get("hydra_balance_weight", 0.01)),
+        hydra_div_weight=float(cfg.get("hydra_div_weight", 0.05)),
+        hydra_router_dropout=float(cfg.get("hydra_router_dropout", 0.1)),
         tune_mode=mode_val,
         clip_weight_path=clip_weight_path or None,
         clip_cache_dir=clip_cache_dir or None,
@@ -116,7 +121,7 @@ def load_model_from_checkpoint(
     else:
         state_dict = ckpt
 
-    missing, unexpected = model.load_state_dict(state_dict, strict=(lora_type_val in {"molr", "fa_molr"}))
+    missing, unexpected = model.load_state_dict(state_dict, strict=(lora_type_val in {"molr", "fa_molr", "hydra"}))
     if missing:
         print(f"[eval] WARNING missing keys ({len(missing)}): {missing[:5]}", flush=True)
     if unexpected:

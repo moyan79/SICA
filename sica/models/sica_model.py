@@ -33,6 +33,7 @@ from .lora import (
     parse_qkv_spec,
 )
 from .fa_molr import FAMoLRBranch, FAMoLRRoutingState, RecursionGuidedPatchMILHead
+from .hydra_lora import HydraCLSRouter, HydraLoRABranch, HydraMultiheadAttention, HydraRoutingState
 from .molr import MoLRBranch, MoLRLinear, MoLRMultiheadAttention, MoLRRoutingState
 from .multilayer_cls import MultiLayerCLSHead
 from .spectral_orth import SpectralOrthogonalRegularizer
@@ -103,6 +104,11 @@ class CLIP_LORA_PURE(nn.Module):
         logit_adj_tau: float = 0.0,
         use_multilayer_cls: bool = False,
         multilayer_cls_dropout: float = 0.1,
+        hydra_experts: int = 4,
+        hydra_shallow_blocks: int = 8,
+        hydra_balance_weight: float = 0.01,
+        hydra_div_weight: float = 0.05,
+        hydra_router_dropout: float = 0.1,
     ):
         super().__init__()
         self.backbone_name = name
@@ -143,9 +149,9 @@ class CLIP_LORA_PURE(nn.Module):
         self.lora_qkv_set = parse_qkv_spec(lora_qkv)
 
         self.lora_type = lora_type.lower().strip()
-        if self.lora_type not in {"standard", "loop", "gated_loop", "layer_loop", "molr", "fa_molr"}:
+        if self.lora_type not in {"standard", "loop", "gated_loop", "layer_loop", "molr", "fa_molr", "hydra"}:
             raise ValueError(
-                f"Unknown lora_type={lora_type!r}; expected standard|loop|gated_loop|layer_loop|molr|fa_molr."
+                f"Unknown lora_type={lora_type!r}; expected standard|loop|gated_loop|layer_loop|molr|fa_molr|hydra."
             )
         self.loop_steps = int(loop_steps)
         self.loop_init_gamma = float(loop_init_gamma)
@@ -186,6 +192,16 @@ class CLIP_LORA_PURE(nn.Module):
         self.logit_adj_tau = float(logit_adj_tau)
         self.use_multilayer_cls = bool(use_multilayer_cls)
         self.multilayer_cls_dropout = float(multilayer_cls_dropout)
+        self.hydra_experts = int(hydra_experts)
+        self.hydra_shallow_blocks = int(hydra_shallow_blocks)
+        self.hydra_balance_weight = float(hydra_balance_weight)
+        self.hydra_div_weight = float(hydra_div_weight)
+        self.hydra_router_dropout = float(hydra_router_dropout)
+        self.hydra_routing: Optional[HydraRoutingState] = (
+            HydraRoutingState(self.hydra_experts) if self.lora_type == "hydra" else None
+        )
+        self._hydra_routers: List[HydraCLSRouter] = []
+        self._last_hydra_stats: Optional[Dict[str, Any]] = None
         if self.use_multilayer_cls:
             blocks = self._find_transformer_blocks()
             n_layers = len(blocks) if blocks is not None else 1
@@ -245,6 +261,8 @@ class CLIP_LORA_PURE(nn.Module):
                 self._inject_molr_into_visual_attention()
             elif self.lora_type == "fa_molr":
                 self._inject_fa_molr_into_visual_attention()
+            elif self.lora_type == "hydra":
+                self._inject_hydra_into_visual_attention()
             else:
                 self._inject_looped_lora_into_visual_attention()
 
@@ -776,6 +794,106 @@ class CLIP_LORA_PURE(nn.Module):
                         )
                         attn.proj = MoLRLinear(proj_out, branch_out)
 
+    def _inject_hydra_into_visual_attention(self) -> None:
+        """Inject Semantic-Routed HydraLoRA: shallow linear LoRA + mid-deep [CLS]-routed multi-B experts."""
+        blocks = self._find_transformer_blocks()
+        if blocks is None:
+            raise ValueError(f"HydraLoRA requires a transformer backbone, got {self.backbone_name!r}.")
+
+        num_blocks = len(blocks)
+        n_shallow = min(max(self.hydra_shallow_blocks, 0), max(num_blocks - 1, 0))
+
+        for idx, block in enumerate(blocks):
+            layer_id = idx + 1
+            attn = getattr(block, "attn", None)
+            if not isinstance(attn, nn.MultiheadAttention):
+                raise ValueError(
+                    f"HydraLoRA currently requires OpenAI CLIP nn.MultiheadAttention in block {layer_id}."
+                )
+
+            if idx < n_shallow:
+                # Shallow stage: standard linear LoRA (r=self.lora_r) protecting low-level spatial continuity
+                out_f, in_f = attn.in_proj_weight.shape
+                row_mask = make_qkv_row_mask(out_f, self.lora_qkv_set)
+                lp = LoRAParametrization(
+                    out_features=out_f,
+                    in_features=in_f,
+                    r=self.lora_r,
+                    alpha=self.lora_alpha,
+                    row_mask=row_mask,
+                )
+                lp.layer_id = layer_id
+                lp.lora_name = "in_proj_weight"
+                parametrize.register_parametrization(attn, "in_proj_weight", lp)
+                self._lora_params.append(lp)
+                self._lora_records.append((f"block{layer_id:02d}.in_proj_weight", attn, "in_proj_weight", lp))
+
+                if self.lora_apply_out_proj and hasattr(attn, "out_proj"):
+                    target_out = attn.out_proj
+                    lp_out = LoRAParametrization(
+                        out_features=target_out.out_features,
+                        in_features=target_out.in_features,
+                        r=self.lora_r,
+                        alpha=self.lora_alpha,
+                        row_mask=None,
+                    )
+                    lp_out.layer_id = layer_id
+                    lp_out.lora_name = "out_proj.weight"
+                    parametrize.register_parametrization(target_out, "weight", lp_out)
+                    self._lora_params.append(lp_out)
+                    self._lora_records.append(
+                        (f"block{layer_id:02d}.out_proj.weight", target_out, "weight", lp_out)
+                    )
+            else:
+                # Mid-deep stage: block-level [CLS] semantic router + shared A + E expert B_e
+                out_f, in_f = attn.in_proj_weight.shape
+                row_mask = make_qkv_row_mask(out_f, self.lora_qkv_set)
+                router = HydraCLSRouter(
+                    d_model=in_f,
+                    num_experts=self.hydra_experts,
+                    dropout=self.hydra_router_dropout,
+                )
+                self._hydra_routers.append(router)
+
+                in_branch = HydraLoRABranch(
+                    out_features=out_f,
+                    in_features=in_f,
+                    r=self.lora_r,
+                    alpha=self.lora_alpha,
+                    num_experts=self.hydra_experts,
+                    row_mask=row_mask,
+                )
+                in_branch.layer_id = layer_id
+                in_branch.lora_name = "in_proj_weight"
+                self._lora_params.append(in_branch)
+                self._lora_records.append((f"block{layer_id:02d}.in_proj_weight", attn, "in_proj_weight", in_branch))
+
+                out_branch = None
+                if self.lora_apply_out_proj and hasattr(attn, "out_proj"):
+                    proj = attn.out_proj
+                    out_branch = HydraLoRABranch(
+                        out_features=proj.out_features,
+                        in_features=proj.in_features,
+                        r=self.lora_r,
+                        alpha=self.lora_alpha,
+                        num_experts=self.hydra_experts,
+                        row_mask=None,
+                    )
+                    out_branch.layer_id = layer_id
+                    out_branch.lora_name = "out_proj.weight"
+                    self._lora_params.append(out_branch)
+                    self._lora_records.append(
+                        (f"block{layer_id:02d}.out_proj.weight", proj, "weight", out_branch)
+                    )
+
+                block.attn = HydraMultiheadAttention(
+                    base_attn=attn,
+                    router=router,
+                    routing_state=self.hydra_routing,
+                    in_branch=in_branch,
+                    out_branch=out_branch,
+                )
+
     def update_molr_thresholds(self, distributed: bool = False) -> Optional[Dict[str, Any]]:
         if self.molr_routing is None or self.tune_mode != "lora" or not self.training:
             return None
@@ -798,6 +916,8 @@ class CLIP_LORA_PURE(nn.Module):
         _set_requires_grad(self.shared_lora_bases, flag)
         for lp in self._lora_params:
             _set_requires_grad(lp, flag)
+        for router in self._hydra_routers:
+            _set_requires_grad(router, flag)
 
     @contextlib.contextmanager
     def lora_disabled(self):
@@ -909,6 +1029,8 @@ class CLIP_LORA_PURE(nn.Module):
     def extract_features(self, image: torch.Tensor) -> torch.Tensor:
         if isinstance(self.molr_routing, FAMoLRRoutingState):
             self.molr_routing.reset_patch_depth()
+        if self.hydra_routing is not None:
+            self.hydra_routing.reset_step()
         if self.is_timm:
             feat = self.model.forward_features(image)
             if feat.ndim == 3:
@@ -966,6 +1088,8 @@ class CLIP_LORA_PURE(nn.Module):
             "domain_rank_margin": self.domain_rank_margin if self.domain_rank_weight > 0.0 else 0.0,
             "logit_adj_tau": self.logit_adj_tau,
             "use_multilayer_cls": self.use_multilayer_cls,
+            "hydra_experts": self.hydra_experts if self.lora_type == "hydra" else 0,
+            "hydra_shallow_blocks": self.hydra_shallow_blocks if self.lora_type == "hydra" else 0,
         }
 
     @staticmethod
@@ -1149,6 +1273,23 @@ class CLIP_LORA_PURE(nn.Module):
                 self._last_orth_stats = orth_stats
                 total_loss = total_loss + self.spectral_orth_weight * orth_loss.to(dtype=total_loss.dtype)
                 visual_loss["orth_loss"] = orth_loss.detach()
+            if self.hydra_routing is not None and self.training and self.tune_mode == "lora":
+                bal_loss, hydra_stats = self.hydra_routing.consume_balance_loss(device=total_loss.device)
+                if self.hydra_balance_weight > 0.0:
+                    total_loss = total_loss + self.hydra_balance_weight * bal_loss.to(dtype=total_loss.dtype)
+                    visual_loss["hydra_bal_loss"] = bal_loss.detach()
+                if self.hydra_div_weight > 0.0:
+                    div_terms = [
+                        lp.expert_diversity_loss()
+                        for lp in self._lora_params
+                        if isinstance(lp, HydraLoRABranch)
+                    ]
+                    if div_terms:
+                        div_loss = torch.stack(div_terms).mean()
+                        total_loss = total_loss + self.hydra_div_weight * div_loss.to(dtype=total_loss.dtype)
+                        visual_loss["hydra_div_loss"] = div_loss.detach()
+                        hydra_stats["div_loss"] = round(float(div_loss.detach().item()), 5)
+                self._last_hydra_stats = hydra_stats
             visual_loss["total_loss"] = total_loss.detach()
             out["backward_loss"] = total_loss
             out["loss"] = total_loss

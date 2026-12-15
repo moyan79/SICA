@@ -1400,6 +1400,126 @@ class TestEndToEndSyntheticPipeline(unittest.TestCase):
                 got_logit = reloaded(image=x)["logit"]
             self.assertTrue(torch.allclose(expected_logit, got_logit, atol=1e-6))
 
+    def test_hydra_lora_params_init_grads_diversity_and_reload(self):
+        """Verify exp_hydra: exact ViT-L/14 param count, B=0 init identity, symmetry breaking, grads, strict reload."""
+        m_large = CLIP_LORA_PURE(
+            name="ViT-L/14",
+            lora_r=8,
+            lora_alpha=16.0,
+            lora_type="hydra",
+            hydra_experts=4,
+            hydra_shallow_blocks=8,
+            hydra_balance_weight=0.01,
+            hydra_div_weight=0.05,
+            label_smoothing=0.05,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        stats = m_large.parameter_summary()
+        self.assertEqual(stats["lora_type"], "hydra")
+        self.assertEqual(stats["hydra_experts"], 4)
+        self.assertEqual(stats["hydra_shallow_blocks"], 8)
+        self.assertEqual(stats["trainable"], 2_851_649)
+        self.assertEqual(stats["frozen"], 427_616_513)
+        del m_large
+
+        torch.manual_seed(33)
+        model = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="hydra",
+            hydra_experts=4,
+            hydra_shallow_blocks=1,
+            hydra_balance_weight=0.01,
+            hydra_div_weight=0.05,
+            label_smoothing=0.05,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        x = torch.randn(4, 3, 224, 224)
+        y = torch.tensor([0.0, 1.0, 0.0, 1.0])
+
+        # Verify B=0 init matches lora_disabled() identically
+        model.eval()
+        with torch.no_grad():
+            p_en = model(x)["logit"]
+            with model.lora_disabled():
+                p_dis = model(x)["logit"]
+        self.assertTrue(torch.allclose(p_en, p_dis, atol=1e-6))
+
+        # Verify 2 optimizer steps: all grads finite, zero frozen leaks, and symmetry broken across experts
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=5e-3)
+        model.train()
+        for step in range(2):
+            opt.zero_grad(set_to_none=True)
+            out = model(image=x, label=y)
+            self.assertIn("hydra_bal_loss", out["visual_loss"])
+            self.assertIn("hydra_div_loss", out["visual_loss"])
+            out["backward_loss"].backward()
+            for n, p in model.named_parameters():
+                if p.requires_grad:
+                    self.assertIsNotNone(p.grad, msg=f"Step {step} missing grad on {n}")
+                    self.assertTrue(torch.isfinite(p.grad).all(), msg=f"Step {step} non-finite grad on {n}")
+                else:
+                    self.assertIsNone(p.grad, msg=f"Frozen leak on {n}")
+            opt.step()
+
+        # Verify experts broke symmetry (B_0 != B_1)
+        hydra_branch = [lp for lp in model._lora_params if hasattr(lp, "B_experts")][0]
+        b_all = hydra_branch.B_experts.detach().view(hydra_branch.out_features, 4, 4)
+        self.assertFalse(torch.allclose(b_all[:, 0, :], b_all[:, 1, :], atol=1e-6))
+
+        # Verify strict save -> verify -> reload -> output parity + eval gate collection
+        model.eval()
+        model.hydra_routing.collect_eval_gates = True
+        with torch.no_grad():
+            expected_logit = model(image=x)["logit"]
+            eval_gates = model.hydra_routing.consume_eval_gates()
+        self.assertEqual(tuple(eval_gates.shape), (1, 4, 4))  # 1 mid-deep block, B=4, E=4
+        self.assertTrue(torch.allclose(eval_gates.sum(dim=-1), torch.ones(1, 4), atol=1e-5))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "hydra.pth"
+            torch.save(
+                {
+                    "model": model.state_dict(),
+                    "epoch": 0,
+                    "config": {
+                        "model_name": "ViT-Tiny-Test",
+                        "lora_r": 4,
+                        "lora_alpha": 8.0,
+                        "lora_type": "hydra",
+                        "hydra_experts": 4,
+                        "hydra_shallow_blocks": 1,
+                        "hydra_balance_weight": 0.01,
+                        "hydra_div_weight": 0.05,
+                        "hydra_router_dropout": 0.1,
+                        "tune_mode": "lora",
+                    },
+                },
+                ckpt,
+            )
+            audit = verify_checkpoint(ckpt)
+            self.assertTrue(audit["passed"])
+            reloaded = load_model_from_checkpoint(
+                checkpoint_path=str(ckpt),
+                model_name="",
+                lora_r=None,
+                lora_alpha=None,
+                lora_qkv="",
+                lora_apply_out_proj=None,
+                tune_mode="",
+                clip_weight_path="",
+                clip_cache_dir="",
+                pretrained=False,
+                device=torch.device("cpu"),
+            )
+            self.assertEqual(reloaded.lora_type, "hydra")
+            with torch.no_grad():
+                got_logit = reloaded(image=x)["logit"]
+            self.assertTrue(torch.allclose(expected_logit, got_logit, atol=1e-6))
+
 
 if __name__ == "__main__":
     unittest.main()

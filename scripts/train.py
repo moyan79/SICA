@@ -39,7 +39,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument(
         "--lora-type",
         type=str,
-        choices=["standard", "loop", "gated_loop", "layer_loop", "molr", "fa_molr"],
+        choices=["standard", "loop", "gated_loop", "layer_loop", "molr", "fa_molr", "hydra"],
         default=None,
     )
     p.add_argument("--molr-max-steps", type=int, default=None)
@@ -66,6 +66,11 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--logit-adj-tau", type=float, default=None)
     p.add_argument("--use-multilayer-cls", action="store_true", default=False)
     p.add_argument("--multilayer-cls-dropout", type=float, default=None)
+    p.add_argument("--hydra-experts", type=int, default=None)
+    p.add_argument("--hydra-shallow-blocks", type=int, default=None)
+    p.add_argument("--hydra-balance-weight", type=float, default=None)
+    p.add_argument("--hydra-div-weight", type=float, default=None)
+    p.add_argument("--hydra-router-dropout", type=float, default=None)
     p.add_argument("--loop-steps", type=int, default=None)
     p.add_argument("--loop-init-gamma", type=float, default=None)
     p.add_argument("--loop-activation", type=str, choices=["gelu", "silu", "relu", "tanh"], default=None)
@@ -165,6 +170,11 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         "domain_rank_margin": args.domain_rank_margin,
         "logit_adj_tau": args.logit_adj_tau,
         "multilayer_cls_dropout": args.multilayer_cls_dropout,
+        "hydra_experts": args.hydra_experts,
+        "hydra_shallow_blocks": args.hydra_shallow_blocks,
+        "hydra_balance_weight": args.hydra_balance_weight,
+        "hydra_div_weight": args.hydra_div_weight,
+        "hydra_router_dropout": args.hydra_router_dropout,
         "loop_steps": args.loop_steps,
         "loop_init_gamma": args.loop_init_gamma,
         "loop_activation": args.loop_activation,

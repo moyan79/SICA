@@ -47,7 +47,7 @@ class TrainConfig:
     lora_alpha: float = 16.0
     lora_qkv: str = "qkv"
     lora_apply_out_proj: bool = True
-    lora_type: str = "standard"  # standard | loop | gated_loop | layer_loop | molr | fa_molr
+    lora_type: str = "standard"  # standard | loop | gated_loop | layer_loop | molr | fa_molr | hydra
     loop_steps: int = 3
     loop_init_gamma: float = 0.1
     loop_activation: str = "gelu"
@@ -79,6 +79,11 @@ class TrainConfig:
     logit_adj_tau: float = 0.0
     use_multilayer_cls: bool = False
     multilayer_cls_dropout: float = 0.1
+    hydra_experts: int = 4
+    hydra_shallow_blocks: int = 8
+    hydra_balance_weight: float = 0.01
+    hydra_div_weight: float = 0.05
+    hydra_router_dropout: float = 0.1
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -428,6 +433,11 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         logit_adj_tau=cfg.logit_adj_tau,
         use_multilayer_cls=cfg.use_multilayer_cls,
         multilayer_cls_dropout=cfg.multilayer_cls_dropout,
+        hydra_experts=cfg.hydra_experts,
+        hydra_shallow_blocks=cfg.hydra_shallow_blocks,
+        hydra_balance_weight=cfg.hydra_balance_weight,
+        hydra_div_weight=cfg.hydra_div_weight,
+        hydra_router_dropout=cfg.hydra_router_dropout,
         tune_mode=cfg.tune_mode,
         clip_weight_path=cfg.clip_weight_path or None,
         clip_cache_dir=cfg.clip_cache_dir or None,
@@ -662,6 +672,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     ],
                     "gate_weight_norm": float(raw_model.multilayer_cls_head.gate_proj.weight.detach().float().norm().item()),
                 }
+            if raw_model._last_hydra_stats is not None:
+                row["hydra"] = dict(raw_model._last_hydra_stats)
             history.append(row)
 
             if is_main:
@@ -683,10 +695,15 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                         f"B{d['block']}:{d['weight']:.2f}" for d in row["multilayer_cls"]["prior_top_layers"]
                     )
                     ml_log = f" | ml_cls=[{tops}] gate_norm={row['multilayer_cls']['gate_weight_norm']:.3f}"
+                hydra_log = ""
+                if "hydra" in row:
+                    u_str = ",".join(f"{v:.2f}" for v in row["hydra"]["expert_usage"])
+                    div_s = f" div={row['hydra']['div_loss']:.4f}" if "div_loss" in row["hydra"] else ""
+                    hydra_log = f" | hydra_usage=[{u_str}] ent={row['hydra']['router_entropy']:.3f}{div_s}"
                 _log(
                     f"Epoch {epoch} done in {ep_time:.1f}s | train_loss={train_loss:.4f} "
                     f"val_ACC={row['val_ACC']} val_AUC={row['val_AUC']} "
-                    f"val_AP={row['val_AP']} val_F1={row['val_F1']}{mil_log}{orth_log}{ml_log}",
+                    f"val_AP={row['val_AP']} val_F1={row['val_F1']}{mil_log}{orth_log}{ml_log}{hydra_log}",
                     log_file,
                     is_main,
                 )

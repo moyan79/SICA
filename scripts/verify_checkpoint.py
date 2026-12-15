@@ -48,19 +48,21 @@ def verify_checkpoint(path: Path) -> Dict[str, object]:
         k for k in sd
         if k.endswith(".0.A") or k.endswith("_lora.A") or k.endswith(".lora.A")
         or k.endswith("_molr.A") or k.endswith(".molr.A")
+        or k.endswith("_hydra.A") or k.endswith(".hydra.A")
         or (k.startswith("shared_lora_bases.") and k.endswith(".A"))
     ]
     lora_b_keys = [
         k for k in sd
         if k.endswith(".0.B") or k.endswith("_lora.B") or k.endswith(".lora.B")
         or k.endswith("_molr.B") or k.endswith(".molr.B")
+        or k.endswith("_hydra.B_experts") or k.endswith(".hydra.B_experts")
         or (k.startswith("shared_lora_bases.") and k.endswith(".B"))
     ]
     loop_extra_keys = [
         k for k in sd
         if (".loop_proj." in k or ".loop_norm." in k or k.endswith(".gammas")
             or ".gate_proj." in k or k.endswith(".gate_bias")
-            or k.endswith(".layer_scale"))
+            or k.endswith(".layer_scale") or ".attn.router." in k)
     ]
     molr_keys = [
         k for k in sd
