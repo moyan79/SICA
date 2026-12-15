@@ -254,7 +254,8 @@ def _save_checkpoint(
 ) -> None:
     ctx = ema.average_parameters(raw_model) if (ema is not None and use_ema_weights) else nullcontext()
     with ctx:
-        model_state = raw_model.state_dict()
+        # Clone tensors BEFORE exiting ctx; state_dict() returns live views that restore() would overwrite.
+        model_state = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
     payload = {
         "model": model_state,
         "optimizer": optimizer.state_dict(),

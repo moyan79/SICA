@@ -1659,6 +1659,13 @@ class TestEndToEndSyntheticPipeline(unittest.TestCase):
             self.assertTrue(p0["is_ema_weights"])
             self.assertFalse(plast["is_ema_weights"])
             self.assertIn("ema", p0)
+            # Verify saved EMA model tensors genuinely match ema shadow and differ from raw weights
+            self.assertTrue(
+                torch.allclose(p0["model"]["fc.weight"].float(), p0["ema"]["shadow"]["fc.weight"].float(), atol=1e-6)
+            )
+            self.assertFalse(
+                torch.allclose(p0["model"]["fc.weight"].float(), plast["model"]["fc.weight"].float(), atol=1e-7)
+            )
 
             audit = verify_checkpoint(ckpt0)
             self.assertTrue(audit["passed"])
