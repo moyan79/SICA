@@ -34,6 +34,7 @@ from .lora import (
 )
 from .fa_molr import FAMoLRBranch, FAMoLRRoutingState, RecursionGuidedPatchMILHead
 from .molr import MoLRBranch, MoLRLinear, MoLRMultiheadAttention, MoLRRoutingState
+from .multilayer_cls import MultiLayerCLSHead
 from .spectral_orth import SpectralOrthogonalRegularizer
 
 CHANNELS: Dict[str, int] = {
@@ -100,6 +101,8 @@ class CLIP_LORA_PURE(nn.Module):
         domain_rank_weight: float = 0.0,
         domain_rank_margin: float = 1.5,
         logit_adj_tau: float = 0.0,
+        use_multilayer_cls: bool = False,
+        multilayer_cls_dropout: float = 0.1,
     ):
         super().__init__()
         self.backbone_name = name
@@ -181,6 +184,18 @@ class CLIP_LORA_PURE(nn.Module):
         self.domain_rank_weight = float(domain_rank_weight)
         self.domain_rank_margin = float(domain_rank_margin)
         self.logit_adj_tau = float(logit_adj_tau)
+        self.use_multilayer_cls = bool(use_multilayer_cls)
+        self.multilayer_cls_dropout = float(multilayer_cls_dropout)
+        if self.use_multilayer_cls:
+            blocks = self._find_transformer_blocks()
+            n_layers = len(blocks) if blocks is not None else 1
+            self.multilayer_cls_head: Optional[MultiLayerCLSHead] = MultiLayerCLSHead(
+                feat_dim=self.feat_dim,
+                num_layers=n_layers,
+                dropout=self.multilayer_cls_dropout,
+            )
+        else:
+            self.multilayer_cls_head = None
         self.spectral_orth_reg: Optional[SpectralOrthogonalRegularizer] = None
         self._last_orth_stats: Optional[Dict[str, float]] = None
 
@@ -836,6 +851,8 @@ class CLIP_LORA_PURE(nn.Module):
         _set_requires_grad(self.fc, True)
         if self.patch_mil_head is not None:
             _set_requires_grad(self.patch_mil_head, True)
+        if self.multilayer_cls_head is not None:
+            _set_requires_grad(self.multilayer_cls_head, True)
 
     def _init_spectral_orth_regularizer(self) -> None:
         weight_records: List[Tuple[str, torch.Tensor]] = []
@@ -948,6 +965,7 @@ class CLIP_LORA_PURE(nn.Module):
             "domain_rank_weight": self.domain_rank_weight,
             "domain_rank_margin": self.domain_rank_margin if self.domain_rank_weight > 0.0 else 0.0,
             "logit_adj_tau": self.logit_adj_tau,
+            "use_multilayer_cls": self.use_multilayer_cls,
         }
 
     @staticmethod
@@ -1018,19 +1036,36 @@ class CLIP_LORA_PURE(nn.Module):
             rank_loss = rank_loss * grad_scale + rank_loss.detach() * (1.0 - grad_scale)
         return rank_loss
 
+    def extract_multilayer_cls(self, image: torch.Tensor) -> torch.Tensor:
+        if isinstance(self.molr_routing, FAMoLRRoutingState):
+            self.molr_routing.reset_patch_depth()
+        if self.is_timm:
+            feat = self.extract_features(image)
+            cls_stack = feat.unsqueeze(1)
+        else:
+            cls_stack = self.model.encode_image_multilayer_cls(image)
+        if isinstance(self.molr_routing, FAMoLRRoutingState):
+            self.molr_routing.consume_patch_depth()
+        return cls_stack
+
     def forward(
         self,
         image: torch.Tensor,
         label: Optional[torch.Tensor] = None,
         return_features: bool = False,
         return_patch_map: bool = False,
+        return_layer_weights: bool = False,
         domain_ids: Optional[torch.Tensor] = None,
         logit_prior_offset: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         patch_feats: Optional[torch.Tensor] = None
         patch_depth: Optional[torch.Tensor] = None
+        layer_weights: Optional[torch.Tensor] = None
         if self.patch_mil_head is not None:
             feat, patch_feats, patch_depth = self.extract_features_and_tokens(image)
+        elif self.multilayer_cls_head is not None:
+            cls_stack = self.extract_multilayer_cls(image)
+            feat, layer_weights = self.multilayer_cls_head(cls_stack)
         else:
             feat = self.extract_features(image)
 
@@ -1066,6 +1101,8 @@ class CLIP_LORA_PURE(nn.Module):
             out["patch_logit"] = patch_logit
         if return_features:
             out["features"] = feat
+        if return_layer_weights and layer_weights is not None:
+            out["layer_weights"] = layer_weights
         if return_patch_map and patch_info is not None and patch_feats is not None:
             with torch.no_grad():
                 per_patch_logits = self.patch_mil_head.fc_patch(patch_feats).squeeze(-1)

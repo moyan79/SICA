@@ -101,6 +101,8 @@ def load_model_from_checkpoint(
         patch_mil_fusion_init=float(cfg.get("patch_mil_fusion_init", 0.1)),
         patch_mil_depth_weight_init=float(cfg.get("patch_mil_depth_weight_init", 1.0)),
         patch_mil_dropout=float(cfg.get("patch_mil_dropout", 0.1)),
+        use_multilayer_cls=bool(cfg.get("use_multilayer_cls", False)),
+        multilayer_cls_dropout=float(cfg.get("multilayer_cls_dropout", 0.1)),
         tune_mode=mode_val,
         clip_weight_path=clip_weight_path or None,
         clip_cache_dir=clip_cache_dir or None,

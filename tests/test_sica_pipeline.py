@@ -1308,6 +1308,98 @@ class TestEndToEndSyntheticPipeline(unittest.TestCase):
             else:
                 self.assertIsNone(p.grad, msg=f"Frozen leak on {n}")
 
+    def test_multilayer_cls_rine_head_params_grads_and_roundtrip(self):
+        """Verify exp_rine_cls: exact ViT-L/14 param count, all grads finite, layer weights sum to 1, and reload."""
+        m_large = CLIP_LORA_PURE(
+            name="ViT-L/14",
+            lora_r=8,
+            lora_alpha=16.0,
+            lora_type="standard",
+            label_smoothing=0.05,
+            use_multilayer_cls=True,
+            multilayer_cls_dropout=0.1,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        stats = m_large.parameter_summary()
+        self.assertTrue(stats["use_multilayer_cls"])
+        # Standard SICA (1,180,417) + MultiLayerCLSHead (LN 1536 + gate_proj 18432 + logits 24 + scales 24 = 20,016)
+        self.assertEqual(stats["trainable"], 1_180_417 + 20_016)
+        del m_large
+
+        torch.manual_seed(21)
+        model = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_r=4,
+            lora_alpha=8.0,
+            lora_type="standard",
+            label_smoothing=0.05,
+            use_multilayer_cls=True,
+            multilayer_cls_dropout=0.1,
+            tune_mode="lora",
+            pretrained=False,
+        )
+        x = torch.randn(3, 3, 224, 224)
+        y = torch.tensor([0.0, 1.0, 1.0])
+        model.train()
+        out = model(image=x, label=y, return_features=True, return_layer_weights=True)
+        self.assertIn("layer_weights", out)
+        lw = out["layer_weights"]
+        self.assertEqual(tuple(lw.shape), (3, 2))  # ViT-Tiny-Test has 2 blocks
+        self.assertTrue(torch.allclose(lw.sum(dim=-1), torch.ones(3), atol=1e-5))
+
+        out["backward_loss"].backward()
+        for n, p in model.named_parameters():
+            if p.requires_grad:
+                self.assertIsNotNone(p.grad, msg=f"Missing grad on {n}")
+                self.assertTrue(torch.isfinite(p.grad).all(), msg=f"Non-finite grad on {n}")
+            else:
+                self.assertIsNone(p.grad, msg=f"Frozen leak on {n}")
+        # Ensure gate_proj received non-zero gradient from step 0 despite zero-init
+        self.assertGreater(float(model.multilayer_cls_head.gate_proj.weight.grad.abs().sum().item()), 0.0)
+
+        # Save -> verify -> reload -> output parity check
+        model.eval()
+        with torch.no_grad():
+            expected_logit = model(image=x)["logit"]
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "rine.pth"
+            torch.save(
+                {
+                    "model": model.state_dict(),
+                    "epoch": 0,
+                    "config": {
+                        "model_name": "ViT-Tiny-Test",
+                        "lora_r": 4,
+                        "lora_alpha": 8.0,
+                        "lora_type": "standard",
+                        "use_multilayer_cls": True,
+                        "multilayer_cls_dropout": 0.1,
+                        "tune_mode": "lora",
+                    },
+                },
+                ckpt,
+            )
+            audit = verify_checkpoint(ckpt)
+            self.assertTrue(audit["passed"])
+            reloaded = load_model_from_checkpoint(
+                checkpoint_path=str(ckpt),
+                model_name="",
+                lora_r=None,
+                lora_alpha=None,
+                lora_qkv="",
+                lora_apply_out_proj=None,
+                tune_mode="",
+                clip_weight_path="",
+                clip_cache_dir="",
+                pretrained=False,
+                device=torch.device("cpu"),
+            )
+            self.assertTrue(reloaded.use_multilayer_cls)
+            with torch.no_grad():
+                got_logit = reloaded(image=x)["logit"]
+            self.assertTrue(torch.allclose(expected_logit, got_logit, atol=1e-6))
+
 
 if __name__ == "__main__":
     unittest.main()

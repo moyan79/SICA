@@ -64,6 +64,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--domain-rank-weight", type=float, default=None)
     p.add_argument("--domain-rank-margin", type=float, default=None)
     p.add_argument("--logit-adj-tau", type=float, default=None)
+    p.add_argument("--use-multilayer-cls", action="store_true", default=False)
+    p.add_argument("--multilayer-cls-dropout", type=float, default=None)
     p.add_argument("--loop-steps", type=int, default=None)
     p.add_argument("--loop-init-gamma", type=float, default=None)
     p.add_argument("--loop-activation", type=str, choices=["gelu", "silu", "relu", "tanh"], default=None)
@@ -162,6 +164,7 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         "domain_rank_weight": args.domain_rank_weight,
         "domain_rank_margin": args.domain_rank_margin,
         "logit_adj_tau": args.logit_adj_tau,
+        "multilayer_cls_dropout": args.multilayer_cls_dropout,
         "loop_steps": args.loop_steps,
         "loop_init_gamma": args.loop_init_gamma,
         "loop_activation": args.loop_activation,
@@ -216,6 +219,8 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         merged["fa_global_budget"] = False
     if args.use_patch_mil:
         merged["use_patch_mil"] = True
+    if args.use_multilayer_cls:
+        merged["use_multilayer_cls"] = True
     if args.no_pretrained:
         merged["pretrained"] = False
     if args.no_amp:

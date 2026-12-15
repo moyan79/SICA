@@ -291,6 +291,29 @@ class VisionTransformer(nn.Module):
             tokens = tokens @ self.proj
         return tokens[:, 0, :], tokens[:, 1:, :]
 
+    def forward_multilayer_cls(self, x: torch.Tensor) -> torch.Tensor:
+        """Return CLIP-projected [CLS] tokens from every Transformer block: shape [B, num_layers, output_dim]."""
+        x = self.conv1(x)  # [B, width, grid, grid]
+        x = x.reshape(x.shape[0], x.shape[1], -1)  # [B, width, grid^2]
+        x = x.permute(0, 2, 1)  # [B, grid^2, width]
+        cls = self.class_embedding.to(x.dtype) + torch.zeros(
+            x.shape[0], 1, x.shape[-1], dtype=x.dtype, device=x.device
+        )
+        x = torch.cat([cls, x], dim=1)  # [B, grid^2 + 1, width]
+        x = x + self.positional_embedding.to(x.dtype)
+        x = self.ln_pre(x)
+
+        x = x.permute(1, 0, 2)  # NLD -> LND
+        cls_layers = []
+        for blk in self.transformer.resblocks:
+            x = blk(x)
+            cls_layers.append(x[0])  # [B, width]
+        cls_stack = torch.stack(cls_layers, dim=1)  # [B, num_layers, width]
+        cls_stack = self.ln_post(cls_stack)
+        if self.proj is not None:
+            cls_stack = cls_stack @ self.proj
+        return cls_stack
+
 
 class CLIP(nn.Module):
     def __init__(
@@ -360,6 +383,11 @@ class CLIP(nn.Module):
         if isinstance(self.visual, VisionTransformer):
             return self.visual.forward_tokens(image.type(self.dtype))
         return self.visual(image.type(self.dtype)), None
+
+    def encode_image_multilayer_cls(self, image: torch.Tensor) -> torch.Tensor:
+        if isinstance(self.visual, VisionTransformer):
+            return self.visual.forward_multilayer_cls(image.type(self.dtype))
+        return self.visual(image.type(self.dtype)).unsqueeze(1)
 
     def encode_text(self, text: torch.Tensor) -> torch.Tensor:
         x = self.token_embedding(text).type(self.dtype)

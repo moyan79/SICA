@@ -77,6 +77,8 @@ class TrainConfig:
     domain_rank_weight: float = 0.0
     domain_rank_margin: float = 1.5
     logit_adj_tau: float = 0.0
+    use_multilayer_cls: bool = False
+    multilayer_cls_dropout: float = 0.1
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -424,6 +426,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         domain_rank_weight=cfg.domain_rank_weight,
         domain_rank_margin=cfg.domain_rank_margin,
         logit_adj_tau=cfg.logit_adj_tau,
+        use_multilayer_cls=cfg.use_multilayer_cls,
+        multilayer_cls_dropout=cfg.multilayer_cls_dropout,
         tune_mode=cfg.tune_mode,
         clip_weight_path=cfg.clip_weight_path or None,
         clip_cache_dir=cfg.clip_cache_dir or None,
@@ -648,6 +652,16 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 }
             if raw_model._last_orth_stats is not None:
                 row["spectral_orth"] = dict(raw_model._last_orth_stats)
+            if raw_model.multilayer_cls_head is not None:
+                prior_w = torch.softmax(raw_model.multilayer_cls_head.layer_logits.detach().float(), dim=-1)
+                top_vals, top_idx = torch.topk(prior_w, k=min(3, prior_w.numel()))
+                row["multilayer_cls"] = {
+                    "prior_top_layers": [
+                        {"block": int(i.item()) + 1, "weight": round(float(v.item()), 4)}
+                        for v, i in zip(top_vals, top_idx)
+                    ],
+                    "gate_weight_norm": float(raw_model.multilayer_cls_head.gate_proj.weight.detach().float().norm().item()),
+                }
             history.append(row)
 
             if is_main:
@@ -663,10 +677,16 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                         f" | orth_rL={row['spectral_orth']['r_L_est']:.4f}"
                         f" orth_rR={row['spectral_orth']['r_R_est']:.4f}"
                     )
+                ml_log = ""
+                if "multilayer_cls" in row:
+                    tops = ",".join(
+                        f"B{d['block']}:{d['weight']:.2f}" for d in row["multilayer_cls"]["prior_top_layers"]
+                    )
+                    ml_log = f" | ml_cls=[{tops}] gate_norm={row['multilayer_cls']['gate_weight_norm']:.3f}"
                 _log(
                     f"Epoch {epoch} done in {ep_time:.1f}s | train_loss={train_loss:.4f} "
                     f"val_ACC={row['val_ACC']} val_AUC={row['val_AUC']} "
-                    f"val_AP={row['val_AP']} val_F1={row['val_F1']}{mil_log}{orth_log}",
+                    f"val_AP={row['val_AP']} val_F1={row['val_F1']}{mil_log}{orth_log}{ml_log}",
                     log_file,
                     is_main,
                 )
