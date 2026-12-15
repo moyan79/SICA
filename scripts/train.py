@@ -71,6 +71,9 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--hydra-balance-weight", type=float, default=None)
     p.add_argument("--hydra-div-weight", type=float, default=None)
     p.add_argument("--hydra-router-dropout", type=float, default=None)
+    p.add_argument("--flat-rho", type=float, default=None)
+    p.add_argument("--flat-prob", type=float, default=None)
+    p.add_argument("--ema-decay", type=float, default=None)
     p.add_argument("--loop-steps", type=int, default=None)
     p.add_argument("--loop-init-gamma", type=float, default=None)
     p.add_argument("--loop-activation", type=str, choices=["gelu", "silu", "relu", "tanh"], default=None)
@@ -175,6 +178,9 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         "hydra_balance_weight": args.hydra_balance_weight,
         "hydra_div_weight": args.hydra_div_weight,
         "hydra_router_dropout": args.hydra_router_dropout,
+        "flat_rho": args.flat_rho,
+        "flat_prob": args.flat_prob,
+        "ema_decay": args.ema_decay,
         "loop_steps": args.loop_steps,
         "loop_init_gamma": args.loop_init_gamma,
         "loop_activation": args.loop_activation,

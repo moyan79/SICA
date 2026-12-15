@@ -1520,6 +1520,163 @@ class TestEndToEndSyntheticPipeline(unittest.TestCase):
                 got_logit = reloaded(image=x)["logit"]
             self.assertTrue(torch.allclose(expected_logit, got_logit, atol=1e-6))
 
+    def test_flat_lora_perturbation_and_eval_parity(self):
+        from sica.models.lora import sample_flat_weight_perturbation
+        from sica.models.sica_model import CLIP_LORA_PURE
+
+        # 1. Exact filter-wise norm scaling check
+        torch.manual_seed(0)
+        w = torch.randn(12, 8)
+        pert = sample_flat_weight_perturbation(w, rho=0.08)
+        self.assertEqual(tuple(pert.shape), tuple(w.shape))
+        self.assertTrue(
+            torch.allclose(pert.norm(dim=1), 0.08 * w.norm(dim=1), atol=1e-5, rtol=1e-4)
+        )
+        self.assertFalse(pert.requires_grad)
+
+        # 2. Training stochasticity vs exact eval determinism & zero-extra-param parity
+        torch.manual_seed(7)
+        base_m = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test", lora_r=4, lora_alpha=8.0, lora_type="standard", flat_rho=0.0, pretrained=False
+        )
+        flat_m = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test", lora_r=4, lora_alpha=8.0, lora_type="standard", flat_rho=0.08, pretrained=False
+        )
+        flat_m.load_state_dict(base_m.state_dict(), strict=True)
+        self.assertEqual(
+            flat_m.parameter_summary()["trainable"],
+            base_m.parameter_summary()["trainable"],
+        )
+
+        x = torch.randn(4, 3, 224, 224)
+        y = torch.tensor([0.0, 1.0, 0.0, 1.0])
+
+        # Eval mode: zero perturbation, exact parity with standard LoRA
+        base_m.eval()
+        flat_m.eval()
+        with torch.no_grad():
+            l_base = base_m(image=x)["logit"]
+            l_flat1 = flat_m(image=x)["logit"]
+            l_flat2 = flat_m(image=x)["logit"]
+        self.assertTrue(torch.allclose(l_base, l_flat1, atol=1e-6))
+        self.assertTrue(torch.equal(l_flat1, l_flat2))
+
+        # Train mode: stochastic full-space perturbation changes logits across calls & yields valid grads
+        flat_m.train()
+        opt = torch.optim.AdamW([p for p in flat_m.parameters() if p.requires_grad], lr=1e-3)
+        out1 = flat_m(image=x, label=y)
+        out2 = flat_m(image=x, label=y)
+        self.assertFalse(torch.allclose(out1["logit"].detach(), out2["logit"].detach(), atol=1e-5))
+        opt.zero_grad(set_to_none=True)
+        out2["backward_loss"].backward()
+        for n, p in flat_m.named_parameters():
+            if p.requires_grad:
+                self.assertIsNotNone(p.grad, msg=f"Missing grad on {n}")
+                self.assertTrue(torch.isfinite(p.grad).all(), msg=f"Non-finite grad on {n}")
+            else:
+                self.assertIsNone(p.grad, msg=f"Frozen leak on {n}")
+        opt.step()
+
+    def test_trainable_ema_and_flat_ema_training_smoke(self):
+        from scripts.evaluate import load_model_from_checkpoint
+        from scripts.verify_checkpoint import verify_checkpoint
+        from sica.engine.ema import TrainableEMA
+        from sica.engine.trainer import TrainConfig, run_training
+        from sica.models.sica_model import CLIP_LORA_PURE
+
+        # 1. TrainableEMA tracks ONLY trainable params, updates shadow, and restores raw weights cleanly
+        torch.manual_seed(11)
+        m = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test", lora_r=4, lora_alpha=8.0, lora_type="standard", flat_rho=0.08, pretrained=False
+        )
+        ema = TrainableEMA(m, decay=0.99, use_warmup=True)
+        self.assertEqual(ema.num_tracked_elements, m.parameter_summary()["trainable"])
+
+        orig_fc = m.fc.weight.detach().clone()
+        with torch.no_grad():
+            m.fc.weight.add_(1.0)
+        mutated_fc = m.fc.weight.detach().clone()
+        d1 = ema.update(m)
+        self.assertAlmostEqual(d1, 2.0 / 11.0, places=6)
+
+        with ema.average_parameters(m):
+            expected_shadow = d1 * orig_fc + (1.0 - d1) * mutated_fc
+            self.assertTrue(torch.allclose(m.fc.weight, expected_shadow, atol=1e-6))
+        # Restored exactly to raw weights after context exit
+        self.assertTrue(torch.allclose(m.fc.weight, mutated_fc, atol=1e-7))
+
+        # 2. End-to-end training smoke test with flat_rho=0.08 + ema_decay=0.99
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            img_dir = tmp_path / "imgs"
+            img_dir.mkdir()
+            rows = []
+            for i in range(8):
+                im_path = img_dir / f"im_{i}.png"
+                Image.new("RGB", (64, 64), color=(i * 25, 100, 255 - i * 25)).save(im_path)
+                rows.append(
+                    {
+                        "path": str(im_path),
+                        "label": i % 2,
+                        "domain": "AIGC" if i < 4 else "Deepfake",
+                        "primary_type": "Gan" if i < 4 else "FaceSwap",
+                    }
+                )
+            man_path = tmp_path / "train.json"
+            man_path.write_text(json.dumps(rows), encoding="utf-8")
+
+            out_dir = tmp_path / "out_flat_ema"
+            cfg = TrainConfig(
+                model_name="ViT-Tiny-Test",
+                lora_r=4,
+                lora_alpha=8.0,
+                lora_type="standard",
+                label_smoothing=0.05,
+                flat_rho=0.08,
+                flat_prob=1.0,
+                ema_decay=0.99,
+                pretrained=False,
+                train_manifest=str(man_path),
+                val_manifest=str(man_path),
+                epochs=1,
+                batch_size=4,
+                val_batch_size=4,
+                num_workers=0,
+                use_amp=False,
+                output_dir=str(out_dir),
+            )
+            summary = run_training(cfg)
+            self.assertEqual(summary["status"], "completed")
+            self.assertIn("ema", summary["final_epoch"])
+            self.assertGreater(summary["final_epoch"]["ema"]["num_updates"], 0)
+
+            ckpt0 = out_dir / "checkpoint-0.pth"
+            ckpt_last = out_dir / "checkpoint-last.pth"
+            self.assertTrue(ckpt0.is_file())
+            self.assertTrue(ckpt_last.is_file())
+            p0 = torch.load(ckpt0, map_location="cpu", weights_only=False)
+            plast = torch.load(ckpt_last, map_location="cpu", weights_only=False)
+            self.assertTrue(p0["is_ema_weights"])
+            self.assertFalse(plast["is_ema_weights"])
+            self.assertIn("ema", p0)
+
+            audit = verify_checkpoint(ckpt0)
+            self.assertTrue(audit["passed"])
+            reloaded = load_model_from_checkpoint(
+                checkpoint_path=str(ckpt0),
+                model_name="",
+                lora_r=None,
+                lora_alpha=None,
+                lora_qkv="",
+                lora_apply_out_proj=None,
+                tune_mode="",
+                clip_weight_path="",
+                clip_cache_dir="",
+                pretrained=False,
+                device=torch.device("cpu"),
+            )
+            self.assertEqual(reloaded.flat_rho, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

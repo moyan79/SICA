@@ -1,0 +1,47 @@
+# Exploratory Non-MoLR #3: Flat-LoRA (ICML 2025) + Trainable Weight EMA on standard SICA LoRA
+# Strictly preserves all 3 discovered OOD generalization laws:
+#   1. Exact 1.18M shared low-rank capacity (standard LoRA r=8, alpha=16, ZERO MoLR / ZERO extra params)
+#   2. Strict Block-24 single [CLS] semantic readout (zero shallow/patch shortcut leaks)
+#   3. Zero inference overhead (exact standard LoRA at eval; lossless merge into W_0)
+# Full-space filter-wise random weight perturbation (flat_rho=0.08, calibrated on ViT-L/14:
+# [CLS] cos_sim=0.990, rel_L2_shift=14.3%) guides LoRA into a flat basin in FULL parameter space,
+# while FP32 TrainableEMA (decay=0.999, ~1.2-epoch window) averages iterates to the flat basin center.
+
+model_name: "ViT-L/14"
+num_classes: 1
+lora_r: 8
+lora_alpha: 16.0
+lora_qkv: "qkv"
+lora_apply_out_proj: true
+lora_type: "standard"
+label_smoothing: 0.05
+flat_rho: 0.08
+flat_prob: 1.0
+ema_decay: 0.999
+tune_mode: "lora"
+pretrained: true
+
+# Data (4x A40 DDP -> global batch = 24 * 4 = 96, exact SICA protocol)
+image_size: 224
+norm_type: "clip"
+domain_mode: "unified"
+epochs: 10
+batch_size: 24
+val_batch_size: 64
+accum_iter: 1
+lr: 1.0e-4
+min_lr: 1.0e-5
+warmup_epochs: 0.0
+weight_decay: 0.05
+betas: [0.9, 0.999]
+max_grad_norm: 0.0
+
+seed: 42
+num_workers: 4
+use_amp: true
+val_every: 1
+log_interval: 50
+save_all_epochs: false
+save_epoch0: false
+select_metric: "AUC"
+output_dir: "/mnt/data3/tianxin/SICA/outputs/train/sica_exp_flat_ema_vit_l14_r8_rho008_ema999_ls005_4gpu_20261215"

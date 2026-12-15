@@ -33,6 +33,7 @@ from torch.utils.data.distributed import DistributedSampler
 
 from sica.data.dataset import OpenMMSecDataset, eval_collate_fn
 from sica.data.manifest import filter_samples_by_domain_mode, load_manifest
+from sica.engine.ema import TrainableEMA
 from sica.engine.evaluator import compute_binary_metrics
 from sica.engine.lr_scheduler import adjust_learning_rate
 from sica.models.sica_model import CLIP_LORA_PURE
@@ -84,6 +85,9 @@ class TrainConfig:
     hydra_balance_weight: float = 0.01
     hydra_div_weight: float = 0.05
     hydra_router_dropout: float = 0.1
+    flat_rho: float = 0.0
+    flat_prob: float = 1.0
+    ema_decay: float = 0.0
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -245,15 +249,23 @@ def _save_checkpoint(
     epoch: int,
     cfg: TrainConfig,
     val_metrics: Optional[Dict[str, Any]] = None,
+    ema: Optional[TrainableEMA] = None,
+    use_ema_weights: bool = False,
 ) -> None:
+    ctx = ema.average_parameters(raw_model) if (ema is not None and use_ema_weights) else nullcontext()
+    with ctx:
+        model_state = raw_model.state_dict()
     payload = {
-        "model": raw_model.state_dict(),
+        "model": model_state,
         "optimizer": optimizer.state_dict(),
         "scaler": scaler.state_dict() if scaler is not None else None,
         "epoch": int(epoch),
         "config": asdict(cfg),
         "val_metrics": val_metrics or {},
+        "is_ema_weights": bool(ema is not None and use_ema_weights),
     }
+    if ema is not None:
+        payload["ema"] = ema.state_dict()
     tmp_path = path.with_suffix(".tmp")
     torch.save(payload, tmp_path)
     tmp_path.replace(path)
@@ -438,6 +450,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         hydra_balance_weight=cfg.hydra_balance_weight,
         hydra_div_weight=cfg.hydra_div_weight,
         hydra_router_dropout=cfg.hydra_router_dropout,
+        flat_rho=cfg.flat_rho,
+        flat_prob=cfg.flat_prob,
         tune_mode=cfg.tune_mode,
         clip_weight_path=cfg.clip_weight_path or None,
         clip_cache_dir=cfg.clip_cache_dir or None,
@@ -491,6 +505,18 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         betas=tuple(cfg.betas),
     )
     scaler = _make_grad_scaler(device, cfg.use_amp)
+    ema: Optional[TrainableEMA] = (
+        TrainableEMA(raw_model, decay=cfg.ema_decay, use_warmup=True)
+        if cfg.ema_decay > 0.0
+        else None
+    )
+    if ema is not None:
+        _log(
+            f"TrainableEMA enabled: decay={cfg.ema_decay} tracked_elements={ema.num_tracked_elements:,} "
+            f"(flat_rho={cfg.flat_rho} flat_prob={cfg.flat_prob})",
+            log_file,
+            is_main,
+        )
 
     start_epoch = 0
     best_score = -1.0
@@ -504,6 +530,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
             optimizer.load_state_dict(ckpt["optimizer"])
         if isinstance(ckpt, dict) and "scaler" in ckpt and ckpt["scaler"] is not None:
             scaler.load_state_dict(ckpt["scaler"])
+        if ema is not None and isinstance(ckpt, dict) and "ema" in ckpt and ckpt["ema"] is not None:
+            ema.load_state_dict(ckpt["ema"], device=device)
         if isinstance(ckpt, dict) and "epoch" in ckpt:
             start_epoch = int(ckpt["epoch"]) + 1
         _log(f"Resumed from {cfg.resume} at epoch {start_epoch}", log_file, is_main)
@@ -600,8 +628,16 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     if cfg.max_grad_norm > 0.0:
                         scaler.unscale_(optimizer)
                         torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm)
+                    scale_before = scaler.get_scale() if cfg.use_amp and device.type == "cuda" else 0.0
                     scaler.step(optimizer)
                     scaler.update()
+                    step_applied = (
+                        True
+                        if not (cfg.use_amp and device.type == "cuda")
+                        else (scaler.get_scale() >= scale_before)
+                    )
+                    if ema is not None and step_applied:
+                        ema.update(raw_model)
                     routing_summary = raw_model.update_molr_thresholds(distributed=is_distributed)
                     optimizer.zero_grad(set_to_none=True)
 
@@ -631,15 +667,35 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 train_loss = loss_sum / max(n_steps, 1)
 
             val_metrics: Dict[str, Any] = {}
+            raw_val_metrics: Dict[str, Any] = {}
             if val_loader is not None and ((epoch + 1) % cfg.val_every == 0 or (epoch + 1) == cfg.epochs):
-                val_metrics = _validate(
-                    model=model,
-                    val_loader=val_loader,
-                    device=device,
-                    use_amp=cfg.use_amp,
-                    is_distributed=is_distributed,
-                    world_size=world_size,
-                )
+                if ema is not None:
+                    raw_val_metrics = _validate(
+                        model=model,
+                        val_loader=val_loader,
+                        device=device,
+                        use_amp=cfg.use_amp,
+                        is_distributed=is_distributed,
+                        world_size=world_size,
+                    )
+                    with ema.average_parameters(raw_model):
+                        val_metrics = _validate(
+                            model=model,
+                            val_loader=val_loader,
+                            device=device,
+                            use_amp=cfg.use_amp,
+                            is_distributed=is_distributed,
+                            world_size=world_size,
+                        )
+                else:
+                    val_metrics = _validate(
+                        model=model,
+                        val_loader=val_loader,
+                        device=device,
+                        use_amp=cfg.use_amp,
+                        is_distributed=is_distributed,
+                        world_size=world_size,
+                    )
 
             ep_time = time.time() - t_ep
             row = {
@@ -674,6 +730,15 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 }
             if raw_model._last_hydra_stats is not None:
                 row["hydra"] = dict(raw_model._last_hydra_stats)
+            if ema is not None:
+                row["ema"] = {
+                    "decay": round(ema.current_decay(), 6),
+                    "num_updates": int(ema.num_updates),
+                    "raw_val_ACC": raw_val_metrics.get("ACC"),
+                    "raw_val_AUC": raw_val_metrics.get("AUC"),
+                    "raw_val_AP": raw_val_metrics.get("AP"),
+                    "raw_val_F1": raw_val_metrics.get("F1"),
+                }
             history.append(row)
 
             if is_main:
@@ -700,10 +765,18 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     u_str = ",".join(f"{v:.2f}" for v in row["hydra"]["expert_usage"])
                     div_s = f" div={row['hydra']['div_loss']:.4f}" if "div_loss" in row["hydra"] else ""
                     hydra_log = f" | hydra_usage=[{u_str}] ent={row['hydra']['router_entropy']:.3f}{div_s}"
+                ema_log = ""
+                if "ema" in row:
+                    r_acc = row["ema"].get("raw_val_ACC")
+                    r_auc = row["ema"].get("raw_val_AUC")
+                    if r_acc is not None and r_auc is not None:
+                        ema_log = f" | ema_d={row['ema']['decay']:.5f} raw_ACC={r_acc:.4f} raw_AUC={r_auc:.5f}"
+                    else:
+                        ema_log = f" | ema_d={row['ema']['decay']:.5f} updates={row['ema']['num_updates']}"
                 _log(
                     f"Epoch {epoch} done in {ep_time:.1f}s | train_loss={train_loss:.4f} "
                     f"val_ACC={row['val_ACC']} val_AUC={row['val_AUC']} "
-                    f"val_AP={row['val_AP']} val_F1={row['val_F1']}{mil_log}{orth_log}{ml_log}{hydra_log}",
+                    f"val_AP={row['val_AP']} val_F1={row['val_F1']}{mil_log}{orth_log}{ml_log}{hydra_log}{ema_log}",
                     log_file,
                     is_main,
                 )
@@ -725,17 +798,44 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     f.write(json.dumps(row) + "\n")
 
                 # Save checkpoints carefully (respecting disk budget)
-                _save_checkpoint(out_dir / "checkpoint-last.pth", raw_model, optimizer, scaler, epoch, cfg, val_metrics)
+                # Keep raw weights in checkpoint-last.pth for exact resume; save EMA weights in epoch/best checkpoints.
+                _save_checkpoint(
+                    out_dir / "checkpoint-last.pth",
+                    raw_model,
+                    optimizer,
+                    scaler,
+                    epoch,
+                    cfg,
+                    val_metrics,
+                    ema=ema,
+                    use_ema_weights=False,
+                )
                 if cfg.save_all_epochs or (cfg.save_epoch0 and epoch == 0) or (epoch == cfg.epochs - 1):
                     _save_checkpoint(
-                        out_dir / f"checkpoint-{epoch}.pth", raw_model, optimizer, scaler, epoch, cfg, val_metrics
+                        out_dir / f"checkpoint-{epoch}.pth",
+                        raw_model,
+                        optimizer,
+                        scaler,
+                        epoch,
+                        cfg,
+                        val_metrics,
+                        ema=ema,
+                        use_ema_weights=(ema is not None),
                     )
                 score = val_metrics.get(cfg.select_metric)
                 if score is not None and float(score) > best_score:
                     best_score = float(score)
                     best_epoch = epoch
                     _save_checkpoint(
-                        out_dir / "checkpoint-best.pth", raw_model, optimizer, scaler, epoch, cfg, val_metrics
+                        out_dir / "checkpoint-best.pth",
+                        raw_model,
+                        optimizer,
+                        scaler,
+                        epoch,
+                        cfg,
+                        val_metrics,
+                        ema=ema,
+                        use_ema_weights=(ema is not None),
                     )
 
             if is_distributed:

@@ -109,6 +109,8 @@ class CLIP_LORA_PURE(nn.Module):
         hydra_balance_weight: float = 0.01,
         hydra_div_weight: float = 0.05,
         hydra_router_dropout: float = 0.1,
+        flat_rho: float = 0.0,
+        flat_prob: float = 1.0,
     ):
         super().__init__()
         self.backbone_name = name
@@ -197,6 +199,12 @@ class CLIP_LORA_PURE(nn.Module):
         self.hydra_balance_weight = float(hydra_balance_weight)
         self.hydra_div_weight = float(hydra_div_weight)
         self.hydra_router_dropout = float(hydra_router_dropout)
+        if float(flat_rho) < 0.0:
+            raise ValueError(f"flat_rho must be >= 0, got {flat_rho}")
+        if not (0.0 <= float(flat_prob) <= 1.0):
+            raise ValueError(f"flat_prob must be in [0, 1], got {flat_prob}")
+        self.flat_rho = float(flat_rho)
+        self.flat_prob = float(flat_prob)
         self.hydra_routing: Optional[HydraRoutingState] = (
             HydraRoutingState(self.hydra_experts) if self.lora_type == "hydra" else None
         )
@@ -322,6 +330,8 @@ class CLIP_LORA_PURE(nn.Module):
                         r=self.lora_r,
                         alpha=self.lora_alpha,
                         row_mask=row_mask,
+                        flat_rho=self.flat_rho,
+                        flat_prob=self.flat_prob,
                     )
                     lp.layer_id = layer_id
                     lp.lora_name = "in_proj_weight"
@@ -339,6 +349,8 @@ class CLIP_LORA_PURE(nn.Module):
                         r=self.lora_r,
                         alpha=self.lora_alpha,
                         row_mask=None,
+                        flat_rho=self.flat_rho,
+                        flat_prob=self.flat_prob,
                     )
                     lp_out.layer_id = layer_id
                     lp_out.lora_name = "out_proj.weight"
@@ -357,6 +369,8 @@ class CLIP_LORA_PURE(nn.Module):
                     r=self.lora_r,
                     alpha=self.lora_alpha,
                     row_mask=row_mask,
+                    flat_rho=self.flat_rho,
+                    flat_prob=self.flat_prob,
                 )
                 lp.layer_id = layer_id
                 lp.lora_name = "qkv.weight"
@@ -374,6 +388,8 @@ class CLIP_LORA_PURE(nn.Module):
                         r=self.lora_r,
                         alpha=self.lora_alpha,
                         row_mask=None,
+                        flat_rho=self.flat_rho,
+                        flat_prob=self.flat_prob,
                     )
                     lp_proj.layer_id = layer_id
                     lp_proj.lora_name = "proj.weight"
@@ -836,6 +852,8 @@ class CLIP_LORA_PURE(nn.Module):
                         r=self.lora_r,
                         alpha=self.lora_alpha,
                         row_mask=None,
+                        flat_rho=self.flat_rho,
+                        flat_prob=self.flat_prob,
                     )
                     lp_out.layer_id = layer_id
                     lp_out.lora_name = "out_proj.weight"
@@ -1090,6 +1108,8 @@ class CLIP_LORA_PURE(nn.Module):
             "use_multilayer_cls": self.use_multilayer_cls,
             "hydra_experts": self.hydra_experts if self.lora_type == "hydra" else 0,
             "hydra_shallow_blocks": self.hydra_shallow_blocks if self.lora_type == "hydra" else 0,
+            "flat_rho": self.flat_rho,
+            "flat_prob": self.flat_prob if self.flat_rho > 0.0 else 0.0,
         }
 
     @staticmethod
@@ -1185,13 +1205,19 @@ class CLIP_LORA_PURE(nn.Module):
         patch_feats: Optional[torch.Tensor] = None
         patch_depth: Optional[torch.Tensor] = None
         layer_weights: Optional[torch.Tensor] = None
-        if self.patch_mil_head is not None:
-            feat, patch_feats, patch_depth = self.extract_features_and_tokens(image)
-        elif self.multilayer_cls_head is not None:
-            cls_stack = self.extract_multilayer_cls(image)
-            feat, layer_weights = self.multilayer_cls_head(cls_stack)
-        else:
-            feat = self.extract_features(image)
+        cache_ctx = (
+            parametrize.cached()
+            if (self.training and self.flat_rho > 0.0)
+            else contextlib.nullcontext()
+        )
+        with cache_ctx:
+            if self.patch_mil_head is not None:
+                feat, patch_feats, patch_depth = self.extract_features_and_tokens(image)
+            elif self.multilayer_cls_head is not None:
+                cls_stack = self.extract_multilayer_cls(image)
+                feat, layer_weights = self.multilayer_cls_head(cls_stack)
+            else:
+                feat = self.extract_features(image)
 
         cls_logit = self.fc(feat)
         if cls_logit.ndim == 2 and cls_logit.shape[1] == 1:

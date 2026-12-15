@@ -59,6 +59,8 @@ def main() -> None:
     p.add_argument("--hydra-balance-weight", type=float, default=0.01)
     p.add_argument("--hydra-div-weight", type=float, default=0.05)
     p.add_argument("--hydra-router-dropout", type=float, default=0.1)
+    p.add_argument("--flat-rho", type=float, default=0.0)
+    p.add_argument("--flat-prob", type=float, default=1.0)
     p.add_argument("--loop-steps", type=int, default=3)
     p.add_argument("--loop-init-gamma", type=float, default=0.1)
     p.add_argument("--loop-activation", default="gelu", choices=["gelu", "silu", "relu", "tanh"])
@@ -114,6 +116,8 @@ def main() -> None:
         hydra_balance_weight=args.hydra_balance_weight,
         hydra_div_weight=args.hydra_div_weight,
         hydra_router_dropout=args.hydra_router_dropout,
+        flat_rho=args.flat_rho,
+        flat_prob=args.flat_prob,
         loop_steps=args.loop_steps,
         loop_init_gamma=args.loop_init_gamma,
         loop_activation=args.loop_activation,

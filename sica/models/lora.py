@@ -55,8 +55,36 @@ def make_qkv_row_mask(out_features: int, qkv_set: Set[str]) -> torch.Tensor:
     return mask
 
 
+def sample_flat_weight_perturbation(
+    weight: torch.Tensor,
+    rho: float,
+    eps: float = 1e-12,
+) -> torch.Tensor:
+    """Filter-wise normalized random full-space perturbation (Flat-LoRA, ICML 2025).
+
+    For each output filter row w_i of W_eff = W_0 + ΔW, draws isotropic Gaussian direction
+    z_i ~ N(0, I) and rescales it so ||eps_i||_2 = rho * ||w_i||_2 (pure FP32 for AMP safety).
+    Returned tensor is detached so autograd computes exact grad_{A,B} L(W_0 + ΔW + eps_W).
+    """
+    w_f = weight.detach().float()
+    z = torch.randn_like(w_f)
+    if w_f.ndim >= 2:
+        reduce_dims = tuple(range(1, w_f.ndim))
+        w_norm = w_f.norm(dim=reduce_dims, keepdim=True)
+        z_norm = z.norm(dim=reduce_dims, keepdim=True).clamp_min(eps)
+    else:
+        w_norm = w_f.norm()
+        z_norm = z.norm().clamp_min(eps)
+    pert = (float(rho) * w_norm) * (z / z_norm)
+    return pert.to(device=weight.device, dtype=weight.dtype)
+
+
 class LoRAParametrization(nn.Module):
-    """Standard low-rank weight parametrization: W_eff = W_0 + (alpha / r) * (B @ A) [* row_mask]."""
+    """Standard low-rank weight parametrization: W_eff = W_0 + (alpha / r) * (B @ A) [* row_mask].
+
+    When `flat_rho > 0.0`, applies Flat-LoRA (ICML 2025) filter-wise random weight perturbation
+    in the full parameter space during training only (zero inference overhead / exact eval parity).
+    """
 
     def __init__(
         self,
@@ -65,15 +93,23 @@ class LoRAParametrization(nn.Module):
         r: int = 8,
         alpha: float = 16.0,
         row_mask: Optional[torch.Tensor] = None,
+        flat_rho: float = 0.0,
+        flat_prob: float = 1.0,
     ):
         super().__init__()
         if r <= 0:
             raise ValueError(f"LoRA rank r must be positive, got {r}")
+        if float(flat_rho) < 0.0:
+            raise ValueError(f"flat_rho must be >= 0, got {flat_rho}")
+        if not (0.0 <= float(flat_prob) <= 1.0):
+            raise ValueError(f"flat_prob must be in [0, 1], got {flat_prob}")
         self.out_features = int(out_features)
         self.in_features = int(in_features)
         self.r = int(r)
         self.alpha = float(alpha)
         self.scaling = float(alpha) / float(r)
+        self.flat_rho = float(flat_rho)
+        self.flat_prob = float(flat_prob)
         self.enabled = True
 
         self.A = nn.Parameter(torch.zeros(self.r, self.in_features))
@@ -97,7 +133,11 @@ class LoRAParametrization(nn.Module):
         if not self.enabled:
             return W
         dW = self.delta_weight().to(dtype=W.dtype, device=W.device)
-        return W + dW
+        W_eff = W + dW
+        if self.training and self.flat_rho > 0.0:
+            if self.flat_prob >= 1.0 or float(torch.rand((), device=W.device).item()) < self.flat_prob:
+                W_eff = W_eff + sample_flat_weight_perturbation(W_eff, rho=self.flat_rho)
+        return W_eff
 
 
 class SharedLoRABasis(nn.Module):
