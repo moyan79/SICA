@@ -93,6 +93,10 @@ class TrainConfig:
     effort_orth_weight: float = 0.1
     effort_ksv_weight: float = 0.05
     effort_s_floor: float = 0.05
+    effort_shallow_blocks: int = 0
+    effort_k_main_shallow: int = 0
+    effort_s_floor_shallow: float = 0.0
+    effort_orth_weight_shallow: float = -1.0
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -463,6 +467,10 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         effort_orth_weight=cfg.effort_orth_weight,
         effort_ksv_weight=cfg.effort_ksv_weight,
         effort_s_floor=cfg.effort_s_floor,
+        effort_shallow_blocks=cfg.effort_shallow_blocks,
+        effort_k_main_shallow=cfg.effort_k_main_shallow,
+        effort_s_floor_shallow=cfg.effort_s_floor_shallow,
+        effort_orth_weight_shallow=cfg.effort_orth_weight_shallow,
         tune_mode=cfg.tune_mode,
         clip_weight_path=cfg.clip_weight_path or None,
         clip_cache_dir=cfg.clip_cache_dir or None,

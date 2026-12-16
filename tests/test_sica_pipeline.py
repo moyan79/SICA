@@ -1803,6 +1803,34 @@ class TestEndToEndSyntheticPipeline(unittest.TestCase):
                 got_logit = reloaded(image=x)["logit"]
             self.assertTrue(torch.allclose(expected_logit, got_logit, atol=1e-6))
 
+        # 3. Verify Hierarchical Spectral-Stiffness Effort (shallow vs deep k_main/s_floor/orth_w)
+        hier_m = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_type="effort",
+            effort_r=4,
+            effort_k_main=20,
+            effort_orth_weight=0.15,
+            effort_ksv_weight=0.03,
+            effort_s_floor=0.08,
+            effort_shallow_blocks=1,
+            effort_k_main_shallow=8,
+            effort_s_floor_shallow=0.15,
+            effort_orth_weight_shallow=0.03,
+            pretrained=False,
+        )
+        self.assertEqual(hier_m.parameter_summary()["effort_shallow_blocks"], 1)
+        shallow_eps = [lp for lp in hier_m._lora_params if lp.layer_id == 1]
+        deep_eps = [lp for lp in hier_m._lora_params if lp.layer_id == 2]
+        self.assertTrue(all(lp.k_main == 8 and abs(lp.effort_orth_weight - 0.03) < 1e-8 for lp in shallow_eps))
+        self.assertTrue(all(lp.k_main == 20 and abs(lp.effort_orth_weight - 0.15) < 1e-8 for lp in deep_eps))
+        hier_m.train()
+        out_h = hier_m(image=x, label=y)
+        out_h["backward_loss"].backward()
+        for n, p in hier_m.named_parameters():
+            if p.requires_grad:
+                self.assertIsNotNone(p.grad, msg=f"Missing hier grad on {n}")
+                self.assertTrue(torch.isfinite(p.grad).all(), msg=f"Non-finite hier grad on {n}")
+
 
 if __name__ == "__main__":
     unittest.main()

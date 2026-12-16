@@ -66,6 +66,10 @@ def main() -> None:
     p.add_argument("--effort-orth-weight", type=float, default=0.1)
     p.add_argument("--effort-ksv-weight", type=float, default=0.05)
     p.add_argument("--effort-s-floor", type=float, default=0.05)
+    p.add_argument("--effort-shallow-blocks", type=int, default=0)
+    p.add_argument("--effort-k-main-shallow", type=int, default=0)
+    p.add_argument("--effort-s-floor-shallow", type=float, default=0.0)
+    p.add_argument("--effort-orth-weight-shallow", type=float, default=-1.0)
     p.add_argument("--loop-steps", type=int, default=3)
     p.add_argument("--loop-init-gamma", type=float, default=0.1)
     p.add_argument("--loop-activation", default="gelu", choices=["gelu", "silu", "relu", "tanh"])
@@ -128,6 +132,10 @@ def main() -> None:
         effort_orth_weight=args.effort_orth_weight,
         effort_ksv_weight=args.effort_ksv_weight,
         effort_s_floor=args.effort_s_floor,
+        effort_shallow_blocks=args.effort_shallow_blocks,
+        effort_k_main_shallow=args.effort_k_main_shallow,
+        effort_s_floor_shallow=args.effort_s_floor_shallow,
+        effort_orth_weight_shallow=args.effort_orth_weight_shallow,
         loop_steps=args.loop_steps,
         loop_init_gamma=args.loop_init_gamma,
         loop_activation=args.loop_activation,

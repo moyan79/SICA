@@ -1,0 +1,55 @@
+# Exploratory Original Design (Stage 1 Step 2): Hierarchical Spectral-Stiffness Effort (exp_effort_hier)
+# Directly driven by our empirical discovery of the Cross-Domain Spectral-Stiffness Trade-off:
+#   - Effort_1e4 (high stiffness, r_256^L=0.972) -> IMDL 90.85% AUC (+3.44 pp!), AIGC/Other 85.92% (#1)
+#   - Eff4e4_best7 (moderate stiffness, r_256^L=0.958) -> Deepfake 94.34% (#1), Doc AP 66.63% / F1 60.96% (#1)
+# Original Solution: Depth-Adaptive Hierarchical Spectral Stiffness (1.18M exact params, zero MoLR, lossless merge)
+#   - Shallow Blocks 1..8 (low-level texture/layout for Doc & Deepfake):
+#       k_main=128, s_floor=0.15, orth_w=0.03 (flexible residual adaptation)
+#   - Mid-Deep Blocks 9..24 (global semantic manifold for IMDL & unseen AIGC/Other):
+#       k_main=384, s_floor=0.08, orth_w=0.15 (strict hard-orthogonal protection of top-384 CLIP directions)
+#   - Balanced golden learning rate: lr=2.5e-4 -> 2.5e-5 with 0.5-epoch warmup & max_grad_norm=1.0.
+
+model_name: "ViT-L/14"
+num_classes: 1
+lora_r: 8
+lora_alpha: 16.0
+lora_qkv: "qkv"
+lora_apply_out_proj: true
+lora_type: "effort"
+effort_r: 6
+effort_k_main: 384
+effort_orth_weight: 0.15
+effort_ksv_weight: 0.03
+effort_s_floor: 0.08
+effort_shallow_blocks: 8
+effort_k_main_shallow: 128
+effort_s_floor_shallow: 0.15
+effort_orth_weight_shallow: 0.03
+label_smoothing: 0.05
+tune_mode: "lora"
+pretrained: true
+
+# Data (4x A40 DDP -> global batch = 24 * 4 = 96, exact SICA protocol)
+image_size: 224
+norm_type: "clip"
+domain_mode: "unified"
+epochs: 10
+batch_size: 24
+val_batch_size: 64
+accum_iter: 1
+lr: 2.5e-4
+min_lr: 2.5e-5
+warmup_epochs: 0.5
+weight_decay: 0.05
+betas: [0.9, 0.999]
+max_grad_norm: 1.0
+
+seed: 42
+num_workers: 4
+use_amp: true
+val_every: 1
+log_interval: 50
+save_all_epochs: false
+save_epoch0: false
+select_metric: "AUC"
+output_dir: "/mnt/data3/tianxin/SICA/outputs/train/sica_exp_effort_hier_vit_l14_r6_s128_d384_4gpu_20261216"

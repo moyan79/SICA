@@ -117,6 +117,10 @@ class CLIP_LORA_PURE(nn.Module):
         effort_orth_weight: float = 0.1,
         effort_ksv_weight: float = 0.05,
         effort_s_floor: float = 0.05,
+        effort_shallow_blocks: int = 0,
+        effort_k_main_shallow: int = 0,
+        effort_s_floor_shallow: float = 0.0,
+        effort_orth_weight_shallow: float = -1.0,
     ):
         super().__init__()
         self.backbone_name = name
@@ -220,6 +224,10 @@ class CLIP_LORA_PURE(nn.Module):
         self.effort_orth_weight = float(effort_orth_weight)
         self.effort_ksv_weight = float(effort_ksv_weight)
         self.effort_s_floor = float(effort_s_floor)
+        self.effort_shallow_blocks = int(effort_shallow_blocks)
+        self.effort_k_main_shallow = int(effort_k_main_shallow)
+        self.effort_s_floor_shallow = float(effort_s_floor_shallow)
+        self.effort_orth_weight_shallow = float(effort_orth_weight_shallow)
         self._last_effort_stats: Optional[Dict[str, Any]] = None
         self.hydra_routing: Optional[HydraRoutingState] = (
             HydraRoutingState(self.hydra_experts) if self.lora_type == "hydra" else None
@@ -418,7 +426,16 @@ class CLIP_LORA_PURE(nn.Module):
                     )
 
     def _inject_effort_into_visual_attention(self) -> None:
-        """Inject Effort (ICML 2025 Oral) SVD residual subspace orthogonal parametrization."""
+        """Inject Effort (ICML 2025 Oral) SVD residual subspace orthogonal parametrization.
+
+        Supports optional Hierarchical Spectral-Stiffness (`effort_shallow_blocks > 0`):
+          - Shallow blocks (1..effort_shallow_blocks) use lighter spectral stiffness
+            (`effort_k_main_shallow`, `effort_s_floor_shallow`, `effort_orth_weight_shallow`)
+            for low-level Doc/Deepfake adaptation.
+          - Mid-deep blocks use stronger principal-subspace protection (`effort_k_main`,
+            `effort_s_floor`, `effort_orth_weight`) to preserve CLIP's global semantic manifold
+            for IMDL and unseen AIGC/Other OOD generalization.
+        """
         blocks = self._find_transformer_blocks()
         if blocks is None:
             return
@@ -429,18 +446,36 @@ class CLIP_LORA_PURE(nn.Module):
             if attn_layer is None:
                 continue
 
+            is_shallow = self.effort_shallow_blocks > 0 and layer_id <= self.effort_shallow_blocks
+            k_main_l = (
+                self.effort_k_main_shallow
+                if (is_shallow and self.effort_k_main_shallow > 0)
+                else self.effort_k_main
+            )
+            s_floor_l = (
+                self.effort_s_floor_shallow
+                if (is_shallow and self.effort_s_floor_shallow > 0.0)
+                else self.effort_s_floor
+            )
+            orth_w_l = (
+                self.effort_orth_weight_shallow
+                if (is_shallow and self.effort_orth_weight_shallow >= 0.0)
+                else self.effort_orth_weight
+            )
+
             if isinstance(attn_layer, nn.MultiheadAttention):
                 if hasattr(attn_layer, "in_proj_weight") and attn_layer.in_proj_weight is not None:
                     ep = EffortSVDParametrization(
                         weight_init=attn_layer.in_proj_weight.detach(),
                         r_res=self.effort_r,
-                        k_main=self.effort_k_main,
-                        s_floor=self.effort_s_floor,
+                        k_main=k_main_l,
+                        s_floor=s_floor_l,
                         split_qkv=True,
                         qkv_set=self.lora_qkv_set,
                     )
                     ep.layer_id = layer_id
                     ep.lora_name = "in_proj_weight"
+                    ep.effort_orth_weight = orth_w_l
                     parametrize.register_parametrization(attn_layer, "in_proj_weight", ep)
                     self._lora_params.append(ep)
                     self._lora_records.append(
@@ -452,12 +487,13 @@ class CLIP_LORA_PURE(nn.Module):
                     ep_out = EffortSVDParametrization(
                         weight_init=target_out.weight.detach(),
                         r_res=self.effort_r,
-                        k_main=self.effort_k_main,
-                        s_floor=self.effort_s_floor,
+                        k_main=k_main_l,
+                        s_floor=s_floor_l,
                         split_qkv=False,
                     )
                     ep_out.layer_id = layer_id
                     ep_out.lora_name = "out_proj.weight"
+                    ep_out.effort_orth_weight = orth_w_l
                     parametrize.register_parametrization(target_out, "weight", ep_out)
                     self._lora_params.append(ep_out)
                     self._lora_records.append(
@@ -469,13 +505,14 @@ class CLIP_LORA_PURE(nn.Module):
                 ep = EffortSVDParametrization(
                     weight_init=target_linear.weight.detach(),
                     r_res=self.effort_r,
-                    k_main=self.effort_k_main,
-                    s_floor=self.effort_s_floor,
+                    k_main=k_main_l,
+                    s_floor=s_floor_l,
                     split_qkv=True,
                     qkv_set=self.lora_qkv_set,
                 )
                 ep.layer_id = layer_id
                 ep.lora_name = "qkv.weight"
+                ep.effort_orth_weight = orth_w_l
                 parametrize.register_parametrization(target_linear, "weight", ep)
                 self._lora_params.append(ep)
                 self._lora_records.append(
@@ -487,12 +524,13 @@ class CLIP_LORA_PURE(nn.Module):
                     ep_proj = EffortSVDParametrization(
                         weight_init=target_proj.weight.detach(),
                         r_res=self.effort_r,
-                        k_main=self.effort_k_main,
-                        s_floor=self.effort_s_floor,
+                        k_main=k_main_l,
+                        s_floor=s_floor_l,
                         split_qkv=False,
                     )
                     ep_proj.layer_id = layer_id
                     ep_proj.lora_name = "proj.weight"
+                    ep_proj.effort_orth_weight = orth_w_l
                     parametrize.register_parametrization(target_proj, "weight", ep_proj)
                     self._lora_params.append(ep_proj)
                     self._lora_records.append(
@@ -587,7 +625,16 @@ class CLIP_LORA_PURE(nn.Module):
                     )
 
     def _inject_effort_into_visual_attention(self) -> None:
-        """Inject Effort (ICML 2025 Oral) SVD residual subspace orthogonal parametrization."""
+        """Inject Effort (ICML 2025 Oral) SVD residual subspace orthogonal parametrization.
+
+        Supports optional Hierarchical Spectral-Stiffness (`effort_shallow_blocks > 0`):
+          - Shallow blocks (1..effort_shallow_blocks) use lighter spectral stiffness
+            (`effort_k_main_shallow`, `effort_s_floor_shallow`, `effort_orth_weight_shallow`)
+            for low-level Doc/Deepfake adaptation.
+          - Mid-deep blocks use stronger principal-subspace protection (`effort_k_main`,
+            `effort_s_floor`, `effort_orth_weight`) to preserve CLIP's global semantic manifold
+            for IMDL and unseen AIGC/Other OOD generalization.
+        """
         blocks = self._find_transformer_blocks()
         if blocks is None:
             return
@@ -598,18 +645,36 @@ class CLIP_LORA_PURE(nn.Module):
             if attn_layer is None:
                 continue
 
+            is_shallow = self.effort_shallow_blocks > 0 and layer_id <= self.effort_shallow_blocks
+            k_main_l = (
+                self.effort_k_main_shallow
+                if (is_shallow and self.effort_k_main_shallow > 0)
+                else self.effort_k_main
+            )
+            s_floor_l = (
+                self.effort_s_floor_shallow
+                if (is_shallow and self.effort_s_floor_shallow > 0.0)
+                else self.effort_s_floor
+            )
+            orth_w_l = (
+                self.effort_orth_weight_shallow
+                if (is_shallow and self.effort_orth_weight_shallow >= 0.0)
+                else self.effort_orth_weight
+            )
+
             if isinstance(attn_layer, nn.MultiheadAttention):
                 if hasattr(attn_layer, "in_proj_weight") and attn_layer.in_proj_weight is not None:
                     ep = EffortSVDParametrization(
                         weight_init=attn_layer.in_proj_weight.detach(),
                         r_res=self.effort_r,
-                        k_main=self.effort_k_main,
-                        s_floor=self.effort_s_floor,
+                        k_main=k_main_l,
+                        s_floor=s_floor_l,
                         split_qkv=True,
                         qkv_set=self.lora_qkv_set,
                     )
                     ep.layer_id = layer_id
                     ep.lora_name = "in_proj_weight"
+                    ep.effort_orth_weight = orth_w_l
                     parametrize.register_parametrization(attn_layer, "in_proj_weight", ep)
                     self._lora_params.append(ep)
                     self._lora_records.append(
@@ -621,12 +686,13 @@ class CLIP_LORA_PURE(nn.Module):
                     ep_out = EffortSVDParametrization(
                         weight_init=target_out.weight.detach(),
                         r_res=self.effort_r,
-                        k_main=self.effort_k_main,
-                        s_floor=self.effort_s_floor,
+                        k_main=k_main_l,
+                        s_floor=s_floor_l,
                         split_qkv=False,
                     )
                     ep_out.layer_id = layer_id
                     ep_out.lora_name = "out_proj.weight"
+                    ep_out.effort_orth_weight = orth_w_l
                     parametrize.register_parametrization(target_out, "weight", ep_out)
                     self._lora_params.append(ep_out)
                     self._lora_records.append(
@@ -638,13 +704,14 @@ class CLIP_LORA_PURE(nn.Module):
                 ep = EffortSVDParametrization(
                     weight_init=target_linear.weight.detach(),
                     r_res=self.effort_r,
-                    k_main=self.effort_k_main,
-                    s_floor=self.effort_s_floor,
+                    k_main=k_main_l,
+                    s_floor=s_floor_l,
                     split_qkv=True,
                     qkv_set=self.lora_qkv_set,
                 )
                 ep.layer_id = layer_id
                 ep.lora_name = "qkv.weight"
+                ep.effort_orth_weight = orth_w_l
                 parametrize.register_parametrization(target_linear, "weight", ep)
                 self._lora_params.append(ep)
                 self._lora_records.append(
@@ -656,12 +723,13 @@ class CLIP_LORA_PURE(nn.Module):
                     ep_proj = EffortSVDParametrization(
                         weight_init=target_proj.weight.detach(),
                         r_res=self.effort_r,
-                        k_main=self.effort_k_main,
-                        s_floor=self.effort_s_floor,
+                        k_main=k_main_l,
+                        s_floor=s_floor_l,
                         split_qkv=False,
                     )
                     ep_proj.layer_id = layer_id
                     ep_proj.lora_name = "proj.weight"
+                    ep_proj.effort_orth_weight = orth_w_l
                     parametrize.register_parametrization(target_proj, "weight", ep_proj)
                     self._lora_params.append(ep_proj)
                     self._lora_records.append(
@@ -1294,6 +1362,7 @@ class CLIP_LORA_PURE(nn.Module):
             "flat_prob": self.flat_prob if self.flat_rho > 0.0 else 0.0,
             "effort_r": self.effort_r if self.lora_type == "effort" else 0,
             "effort_k_main": self.effort_k_main if self.lora_type == "effort" else 0,
+            "effort_shallow_blocks": self.effort_shallow_blocks if self.lora_type == "effort" else 0,
         }
 
     @staticmethod
@@ -1502,18 +1571,23 @@ class CLIP_LORA_PURE(nn.Module):
                 self._last_hydra_stats = hydra_stats
             if self.lora_type == "effort" and self.training and self.tune_mode == "lora":
                 orth_terms = []
+                weighted_orth_terms = []
                 ksv_terms = []
                 for _tag, mod, attr, lp in self._lora_records:
                     if isinstance(lp, EffortSVDParametrization):
                         w0 = getattr(mod.parametrizations, attr).original
                         o_l, k_l = lp.regularization_losses(w0)
                         orth_terms.append(o_l)
+                        ow = float(getattr(lp, "effort_orth_weight", self.effort_orth_weight))
+                        if ow > 0.0:
+                            weighted_orth_terms.append(ow * o_l)
                         ksv_terms.append(k_l)
                 if orth_terms:
                     eff_orth = torch.stack(orth_terms).mean()
                     eff_ksv = torch.stack(ksv_terms).mean()
-                    if self.effort_orth_weight > 0.0:
-                        total_loss = total_loss + self.effort_orth_weight * eff_orth.to(dtype=total_loss.dtype)
+                    if weighted_orth_terms:
+                        eff_orth_weighted = torch.stack(weighted_orth_terms).mean()
+                        total_loss = total_loss + eff_orth_weighted.to(dtype=total_loss.dtype)
                     if self.effort_ksv_weight > 0.0:
                         total_loss = total_loss + self.effort_ksv_weight * eff_ksv.to(dtype=total_loss.dtype)
                     visual_loss["effort_orth_loss"] = eff_orth.detach()

@@ -79,6 +79,10 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--effort-orth-weight", type=float, default=None)
     p.add_argument("--effort-ksv-weight", type=float, default=None)
     p.add_argument("--effort-s-floor", type=float, default=None)
+    p.add_argument("--effort-shallow-blocks", type=int, default=None)
+    p.add_argument("--effort-k-main-shallow", type=int, default=None)
+    p.add_argument("--effort-s-floor-shallow", type=float, default=None)
+    p.add_argument("--effort-orth-weight-shallow", type=float, default=None)
     p.add_argument("--loop-steps", type=int, default=None)
     p.add_argument("--loop-init-gamma", type=float, default=None)
     p.add_argument("--loop-activation", type=str, choices=["gelu", "silu", "relu", "tanh"], default=None)
@@ -191,6 +195,10 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         "effort_orth_weight": args.effort_orth_weight,
         "effort_ksv_weight": args.effort_ksv_weight,
         "effort_s_floor": args.effort_s_floor,
+        "effort_shallow_blocks": args.effort_shallow_blocks,
+        "effort_k_main_shallow": args.effort_k_main_shallow,
+        "effort_s_floor_shallow": args.effort_s_floor_shallow,
+        "effort_orth_weight_shallow": args.effort_orth_weight_shallow,
         "loop_steps": args.loop_steps,
         "loop_init_gamma": args.loop_init_gamma,
         "loop_activation": args.loop_activation,
