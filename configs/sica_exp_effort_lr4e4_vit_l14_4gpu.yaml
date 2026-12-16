@@ -1,0 +1,55 @@
+# Exploratory Non-MoLR #4b: Effort (ICML 2025 Oral) — Unblocked Convergence Edition
+# Motivation:
+#   exp_effort (lr=1e-4, s_floor=0.05) achieved historic breakthroughs EVEN WHILE SEVERELY UNDERFITTED
+#   (ID ACC 95.04%, eff_ksv=0.00055):
+#     - All-time #1 Direct Micro AUC: 93.24%
+#     - IMDL explosion: Paper AUC 90.85% (+3.44 pp over previous record), F1 73.68% (+5.26 pp), ACC 85.20%
+#     - All-time #1 Unseen AIGC/Other AUC: 85.92% (+1.39 pp over FA-MoLR-v3)
+#     - All-time #1 EntireFaceSynthesis AUC: 96.12%
+#   Only underfitted Doc/AIGC (56.43%) and seen AIGC held back total Paper ACC/AUC (83.79%/87.51%).
+# Fix (matching Effort paper's fixed lr=2e-4 total optimization integral under cosine schedule):
+#   - lr=4e-4 -> min_lr=4e-5 (mean 2.2e-4), 0.5-epoch warmup + max_grad_norm=1.0 for smooth SVD steps
+#   - effort_s_floor=0.15 (3x healthier residual gradient scale while keeping Step-0 dW == 0 identically)
+#   - effort_orth_weight=0.05, effort_ksv_weight=0.02 (preserves hard k_main=256 orthogonal moat while
+#     unlocking full 4-domain convergence on Doc and seen AIGC/Deepfake)
+
+model_name: "ViT-L/14"
+num_classes: 1
+lora_r: 8
+lora_alpha: 16.0
+lora_qkv: "qkv"
+lora_apply_out_proj: true
+lora_type: "effort"
+effort_r: 6
+effort_k_main: 256
+effort_orth_weight: 0.05
+effort_ksv_weight: 0.02
+effort_s_floor: 0.15
+label_smoothing: 0.05
+tune_mode: "lora"
+pretrained: true
+
+# Data (4x A40 DDP -> global batch = 24 * 4 = 96, exact SICA protocol)
+image_size: 224
+norm_type: "clip"
+domain_mode: "unified"
+epochs: 10
+batch_size: 24
+val_batch_size: 64
+accum_iter: 1
+lr: 4.0e-4
+min_lr: 4.0e-5
+warmup_epochs: 0.5
+weight_decay: 0.05
+betas: [0.9, 0.999]
+max_grad_norm: 1.0
+
+seed: 42
+num_workers: 4
+use_amp: true
+val_every: 1
+log_interval: 50
+save_all_epochs: false
+save_epoch0: false
+select_metric: "AUC"
+output_dir: "/mnt/data3/tianxin/SICA/outputs/train/sica_exp_effort_lr4e4_vit_l14_r6_k256_sf015_4gpu_20261216"
