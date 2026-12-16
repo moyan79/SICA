@@ -39,7 +39,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument(
         "--lora-type",
         type=str,
-        choices=["standard", "loop", "gated_loop", "layer_loop", "molr", "fa_molr", "hydra"],
+        choices=["standard", "loop", "gated_loop", "layer_loop", "molr", "fa_molr", "hydra", "effort"],
         default=None,
     )
     p.add_argument("--molr-max-steps", type=int, default=None)
@@ -74,6 +74,11 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--flat-rho", type=float, default=None)
     p.add_argument("--flat-prob", type=float, default=None)
     p.add_argument("--ema-decay", type=float, default=None)
+    p.add_argument("--effort-r", type=int, default=None)
+    p.add_argument("--effort-k-main", type=int, default=None)
+    p.add_argument("--effort-orth-weight", type=float, default=None)
+    p.add_argument("--effort-ksv-weight", type=float, default=None)
+    p.add_argument("--effort-s-floor", type=float, default=None)
     p.add_argument("--loop-steps", type=int, default=None)
     p.add_argument("--loop-init-gamma", type=float, default=None)
     p.add_argument("--loop-activation", type=str, choices=["gelu", "silu", "relu", "tanh"], default=None)
@@ -181,6 +186,11 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         "flat_rho": args.flat_rho,
         "flat_prob": args.flat_prob,
         "ema_decay": args.ema_decay,
+        "effort_r": args.effort_r,
+        "effort_k_main": args.effort_k_main,
+        "effort_orth_weight": args.effort_orth_weight,
+        "effort_ksv_weight": args.effort_ksv_weight,
+        "effort_s_floor": args.effort_s_floor,
         "loop_steps": args.loop_steps,
         "loop_init_gamma": args.loop_init_gamma,
         "loop_activation": args.loop_activation,

@@ -131,6 +131,29 @@ def extract_attention_deltas_from_sica_state(
                 pairs.append((prefix, orig_w.detach().float(), dW))
                 continue
 
+            # Case 1a: EffortSVDParametrization (*.parametrizations.<attr>.0.blocks.{i}.{U_res,S_res,Vh_res})
+            effort_b0_u = f"{prefix}.0.blocks.0.U_res"
+            if effort_b0_u in state_dict:
+                blk_deltas = []
+                bi = 0
+                while f"{prefix}.0.blocks.{bi}.U_res0" in state_dict:
+                    u0 = state_dict[f"{prefix}.0.blocks.{bi}.U_res0"].detach().float()
+                    s0 = state_dict[f"{prefix}.0.blocks.{bi}.S_res0"].detach().float()
+                    vh0 = state_dict[f"{prefix}.0.blocks.{bi}.Vh_res0"].detach().float()
+                    uk = f"{prefix}.0.blocks.{bi}.U_res"
+                    if uk in state_dict:
+                        u = state_dict[uk].detach().float()
+                        s = state_dict[f"{prefix}.0.blocks.{bi}.S_res"].detach().float()
+                        vh = state_dict[f"{prefix}.0.blocks.{bi}.Vh_res"].detach().float()
+                        blk_deltas.append((u * s.unsqueeze(0)) @ vh - (u0 * s0.unsqueeze(0)) @ vh0)
+                    else:
+                        blk_deltas.append(torch.zeros((u0.shape[0], vh0.shape[1]), dtype=torch.float32))
+                    bi += 1
+                if blk_deltas:
+                    dW = blk_deltas[0] if len(blk_deltas) == 1 else torch.cat(blk_deltas, dim=0)
+                    pairs.append((prefix, orig_w.detach().float(), dW))
+                    continue
+
             # Case 1b: LayerLoopedLoRAParametrization backed by shared_lora_bases
             # Extract block index & projection type from key (e.g. ...resblocks.0.attn.parametrizations.in_proj_weight.original)
             if ".resblocks." in key:

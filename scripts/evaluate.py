@@ -108,6 +108,11 @@ def load_model_from_checkpoint(
         hydra_balance_weight=float(cfg.get("hydra_balance_weight", 0.01)),
         hydra_div_weight=float(cfg.get("hydra_div_weight", 0.05)),
         hydra_router_dropout=float(cfg.get("hydra_router_dropout", 0.1)),
+        effort_r=int(cfg.get("effort_r", 6)),
+        effort_k_main=int(cfg.get("effort_k_main", 256)),
+        effort_orth_weight=float(cfg.get("effort_orth_weight", 0.1)),
+        effort_ksv_weight=float(cfg.get("effort_ksv_weight", 0.05)),
+        effort_s_floor=float(cfg.get("effort_s_floor", 0.05)),
         tune_mode=mode_val,
         clip_weight_path=clip_weight_path or None,
         clip_cache_dir=clip_cache_dir or None,
@@ -121,7 +126,7 @@ def load_model_from_checkpoint(
     else:
         state_dict = ckpt
 
-    missing, unexpected = model.load_state_dict(state_dict, strict=(lora_type_val in {"molr", "fa_molr", "hydra"}))
+    missing, unexpected = model.load_state_dict(state_dict, strict=(lora_type_val in {"molr", "fa_molr", "hydra", "effort"}))
     if missing:
         print(f"[eval] WARNING missing keys ({len(missing)}): {missing[:5]}", flush=True)
     if unexpected:

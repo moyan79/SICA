@@ -88,6 +88,11 @@ class TrainConfig:
     flat_rho: float = 0.0
     flat_prob: float = 1.0
     ema_decay: float = 0.0
+    effort_r: int = 6
+    effort_k_main: int = 256
+    effort_orth_weight: float = 0.1
+    effort_ksv_weight: float = 0.05
+    effort_s_floor: float = 0.05
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -453,6 +458,11 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         hydra_router_dropout=cfg.hydra_router_dropout,
         flat_rho=cfg.flat_rho,
         flat_prob=cfg.flat_prob,
+        effort_r=cfg.effort_r,
+        effort_k_main=cfg.effort_k_main,
+        effort_orth_weight=cfg.effort_orth_weight,
+        effort_ksv_weight=cfg.effort_ksv_weight,
+        effort_s_floor=cfg.effort_s_floor,
         tune_mode=cfg.tune_mode,
         clip_weight_path=cfg.clip_weight_path or None,
         clip_cache_dir=cfg.clip_cache_dir or None,
@@ -487,6 +497,9 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         "gammas",
         "gate_bias",
         "layer_scale",
+        "U_res",
+        "Vh_res",
+        "S_res",
     )
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -731,6 +744,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 }
             if raw_model._last_hydra_stats is not None:
                 row["hydra"] = dict(raw_model._last_hydra_stats)
+            if raw_model._last_effort_stats is not None:
+                row["effort"] = dict(raw_model._last_effort_stats)
             if ema is not None:
                 row["ema"] = {
                     "decay": round(ema.current_decay(), 6),
@@ -766,6 +781,12 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     u_str = ",".join(f"{v:.2f}" for v in row["hydra"]["expert_usage"])
                     div_s = f" div={row['hydra']['div_loss']:.4f}" if "div_loss" in row["hydra"] else ""
                     hydra_log = f" | hydra_usage=[{u_str}] ent={row['hydra']['router_entropy']:.3f}{div_s}"
+                effort_log = ""
+                if "effort" in row:
+                    effort_log = (
+                        f" | eff_orth={row['effort']['orth_loss']:.5f}"
+                        f" eff_ksv={row['effort']['ksv_loss']:.5f}"
+                    )
                 ema_log = ""
                 if "ema" in row:
                     r_acc = row["ema"].get("raw_val_ACC")
@@ -777,7 +798,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 _log(
                     f"Epoch {epoch} done in {ep_time:.1f}s | train_loss={train_loss:.4f} "
                     f"val_ACC={row['val_ACC']} val_AUC={row['val_AUC']} "
-                    f"val_AP={row['val_AP']} val_F1={row['val_F1']}{mil_log}{orth_log}{ml_log}{hydra_log}{ema_log}",
+                    f"val_AP={row['val_AP']} val_F1={row['val_F1']}{mil_log}{orth_log}{ml_log}{hydra_log}{effort_log}{ema_log}",
                     log_file,
                     is_main,
                 )

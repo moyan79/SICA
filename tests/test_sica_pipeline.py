@@ -1684,6 +1684,125 @@ class TestEndToEndSyntheticPipeline(unittest.TestCase):
             )
             self.assertEqual(reloaded.flat_rho, 0.0)
 
+    def test_effort_svd_residual_subspace_end_to_end(self):
+        from scripts.evaluate import load_model_from_checkpoint
+        from scripts.verify_checkpoint import verify_checkpoint
+        from sica.analysis.spectral import extract_attention_deltas_from_sica_state
+        from sica.models.effort_svd import EffortSVDBlock
+        from sica.models.sica_model import CLIP_LORA_PURE
+
+        # 1. Rank-deficient weight (tail singular values == 0.0, mirroring CLIP Block 1 Q/K)
+        torch.manual_seed(0)
+        u_tmp = torch.randn(16, 8)
+        v_tmp = torch.randn(8, 16)
+        w_rank_def = u_tmp @ v_tmp  # rank <= 8 < 16 -> trailing 8 singular values are 0.0
+        blk = EffortSVDBlock(w_rank_def, r_res=4, k_main=8, s_floor=0.05)
+        self.assertTrue(torch.allclose(blk.delta_weight(), torch.zeros_like(w_rank_def), atol=1e-6))
+        o0, k0 = blk.regularization_losses(w_rank_def)
+        self.assertLess(float(o0.item()), 1e-5)
+        self.assertLess(float(k0.item()), 1e-5)
+        # Step-0 backward must yield non-zero finite grads on ALL U_res, S_res, Vh_res
+        loss_rd = (blk.delta_weight() * torch.randn_like(w_rank_def)).sum()
+        loss_rd.backward()
+        for p_name, p in [("U_res", blk.U_res), ("S_res", blk.S_res), ("Vh_res", blk.Vh_res)]:
+            self.assertIsNotNone(p.grad, msg=f"Missing Step-0 grad on {p_name}")
+            self.assertTrue(torch.isfinite(p.grad).all(), msg=f"Non-finite Step-0 grad on {p_name}")
+            self.assertGreater(float(p.grad.abs().sum().item()), 0.0, msg=f"Dead zero Step-0 grad on {p_name}")
+
+        # 2. Full CLIP_LORA_PURE(lora_type='effort') identity, optimization, reload & spectral extraction
+        torch.manual_seed(13)
+        model = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_type="effort",
+            effort_r=4,
+            effort_k_main=16,
+            effort_orth_weight=0.1,
+            effort_ksv_weight=0.05,
+            effort_s_floor=0.05,
+            label_smoothing=0.05,
+            pretrained=False,
+        )
+        summary = model.parameter_summary()
+        self.assertEqual(summary["lora_type"], "effort")
+        self.assertEqual(summary["effort_r"], 4)
+        self.assertEqual(summary["effort_k_main"], 16)
+
+        x = torch.randn(4, 3, 224, 224)
+        y = torch.tensor([0.0, 1.0, 0.0, 1.0])
+        model.eval()
+        with torch.no_grad():
+            logit_eff0 = model(image=x)["logit"]
+            with model.lora_disabled():
+                logit_base = model(image=x)["logit"]
+        self.assertTrue(torch.allclose(logit_eff0, logit_base, atol=1e-5))
+
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=5e-3)
+        model.train()
+        for step in range(2):
+            opt.zero_grad(set_to_none=True)
+            out = model(image=x, label=y)
+            self.assertIn("effort_orth_loss", out["visual_loss"])
+            self.assertIn("effort_ksv_loss", out["visual_loss"])
+            out["backward_loss"].backward()
+            for n, p in model.named_parameters():
+                if p.requires_grad:
+                    self.assertIsNotNone(p.grad, msg=f"Step {step} missing grad on {n}")
+                    self.assertTrue(torch.isfinite(p.grad).all(), msg=f"Step {step} non-finite grad on {n}")
+                else:
+                    self.assertIsNone(p.grad, msg=f"Frozen leak on {n}")
+            opt.step()
+
+        model.eval()
+        with torch.no_grad():
+            expected_logit = model(image=x)["logit"]
+
+        # Verify offline spectral extraction works on effort state_dict
+        pairs = extract_attention_deltas_from_sica_state(model.state_dict())
+        self.assertEqual(len(pairs), 4)
+        for _tag, w0, dw in pairs:
+            self.assertEqual(tuple(w0.shape), tuple(dw.shape))
+            self.assertGreater(float(dw.abs().sum().item()), 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "effort.pth"
+            torch.save(
+                {
+                    "model": model.state_dict(),
+                    "epoch": 0,
+                    "config": {
+                        "model_name": "ViT-Tiny-Test",
+                        "lora_type": "effort",
+                        "effort_r": 4,
+                        "effort_k_main": 16,
+                        "effort_orth_weight": 0.1,
+                        "effort_ksv_weight": 0.05,
+                        "effort_s_floor": 0.05,
+                        "tune_mode": "lora",
+                    },
+                },
+                ckpt,
+            )
+            audit = verify_checkpoint(ckpt)
+            self.assertTrue(audit["passed"])
+            self.assertEqual(audit["trainable_lora_plus_fc_elements"], summary["trainable"])
+            reloaded = load_model_from_checkpoint(
+                checkpoint_path=str(ckpt),
+                model_name="",
+                lora_r=None,
+                lora_alpha=None,
+                lora_qkv="",
+                lora_apply_out_proj=None,
+                tune_mode="",
+                clip_weight_path="",
+                clip_cache_dir="",
+                pretrained=False,
+                device=torch.device("cpu"),
+            )
+            self.assertEqual(reloaded.lora_type, "effort")
+            with torch.no_grad():
+                got_logit = reloaded(image=x)["logit"]
+            self.assertTrue(torch.allclose(expected_logit, got_logit, atol=1e-6))
+
 
 if __name__ == "__main__":
     unittest.main()

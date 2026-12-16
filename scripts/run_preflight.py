@@ -28,7 +28,7 @@ def main() -> None:
     p.add_argument(
         "--lora-type",
         default="standard",
-        choices=["standard", "loop", "gated_loop", "layer_loop", "molr", "fa_molr", "hydra"],
+        choices=["standard", "loop", "gated_loop", "layer_loop", "molr", "fa_molr", "hydra", "effort"],
     )
     p.add_argument("--molr-max-steps", type=int, default=2)
     p.add_argument("--molr-threshold-lr", type=float, default=1e-3)
@@ -61,6 +61,11 @@ def main() -> None:
     p.add_argument("--hydra-router-dropout", type=float, default=0.1)
     p.add_argument("--flat-rho", type=float, default=0.0)
     p.add_argument("--flat-prob", type=float, default=1.0)
+    p.add_argument("--effort-r", type=int, default=6)
+    p.add_argument("--effort-k-main", type=int, default=256)
+    p.add_argument("--effort-orth-weight", type=float, default=0.1)
+    p.add_argument("--effort-ksv-weight", type=float, default=0.05)
+    p.add_argument("--effort-s-floor", type=float, default=0.05)
     p.add_argument("--loop-steps", type=int, default=3)
     p.add_argument("--loop-init-gamma", type=float, default=0.1)
     p.add_argument("--loop-activation", default="gelu", choices=["gelu", "silu", "relu", "tanh"])
@@ -118,6 +123,11 @@ def main() -> None:
         hydra_router_dropout=args.hydra_router_dropout,
         flat_rho=args.flat_rho,
         flat_prob=args.flat_prob,
+        effort_r=args.effort_r,
+        effort_k_main=args.effort_k_main,
+        effort_orth_weight=args.effort_orth_weight,
+        effort_ksv_weight=args.effort_ksv_weight,
+        effort_s_floor=args.effort_s_floor,
         loop_steps=args.loop_steps,
         loop_init_gamma=args.loop_init_gamma,
         loop_activation=args.loop_activation,

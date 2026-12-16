@@ -32,6 +32,7 @@ from .lora import (
     make_qkv_row_mask,
     parse_qkv_spec,
 )
+from .effort_svd import EffortSVDParametrization
 from .fa_molr import FAMoLRBranch, FAMoLRRoutingState, RecursionGuidedPatchMILHead
 from .hydra_lora import HydraCLSRouter, HydraLoRABranch, HydraMultiheadAttention, HydraRoutingState
 from .molr import MoLRBranch, MoLRLinear, MoLRMultiheadAttention, MoLRRoutingState
@@ -111,6 +112,11 @@ class CLIP_LORA_PURE(nn.Module):
         hydra_router_dropout: float = 0.1,
         flat_rho: float = 0.0,
         flat_prob: float = 1.0,
+        effort_r: int = 6,
+        effort_k_main: int = 256,
+        effort_orth_weight: float = 0.1,
+        effort_ksv_weight: float = 0.05,
+        effort_s_floor: float = 0.05,
     ):
         super().__init__()
         self.backbone_name = name
@@ -151,9 +157,9 @@ class CLIP_LORA_PURE(nn.Module):
         self.lora_qkv_set = parse_qkv_spec(lora_qkv)
 
         self.lora_type = lora_type.lower().strip()
-        if self.lora_type not in {"standard", "loop", "gated_loop", "layer_loop", "molr", "fa_molr", "hydra"}:
+        if self.lora_type not in {"standard", "loop", "gated_loop", "layer_loop", "molr", "fa_molr", "hydra", "effort"}:
             raise ValueError(
-                f"Unknown lora_type={lora_type!r}; expected standard|loop|gated_loop|layer_loop|molr|fa_molr|hydra."
+                f"Unknown lora_type={lora_type!r}; expected standard|loop|gated_loop|layer_loop|molr|fa_molr|hydra|effort."
             )
         self.loop_steps = int(loop_steps)
         self.loop_init_gamma = float(loop_init_gamma)
@@ -205,6 +211,16 @@ class CLIP_LORA_PURE(nn.Module):
             raise ValueError(f"flat_prob must be in [0, 1], got {flat_prob}")
         self.flat_rho = float(flat_rho)
         self.flat_prob = float(flat_prob)
+        self.effort_r = int(effort_r)
+        self.effort_k_main = int(effort_k_main)
+        if float(effort_orth_weight) < 0.0:
+            raise ValueError(f"effort_orth_weight must be >= 0, got {effort_orth_weight}")
+        if float(effort_ksv_weight) < 0.0:
+            raise ValueError(f"effort_ksv_weight must be >= 0, got {effort_ksv_weight}")
+        self.effort_orth_weight = float(effort_orth_weight)
+        self.effort_ksv_weight = float(effort_ksv_weight)
+        self.effort_s_floor = float(effort_s_floor)
+        self._last_effort_stats: Optional[Dict[str, Any]] = None
         self.hydra_routing: Optional[HydraRoutingState] = (
             HydraRoutingState(self.hydra_experts) if self.lora_type == "hydra" else None
         )
@@ -271,6 +287,8 @@ class CLIP_LORA_PURE(nn.Module):
                 self._inject_fa_molr_into_visual_attention()
             elif self.lora_type == "hydra":
                 self._inject_hydra_into_visual_attention()
+            elif self.lora_type == "effort":
+                self._inject_effort_into_visual_attention()
             else:
                 self._inject_looped_lora_into_visual_attention()
 
@@ -399,6 +417,88 @@ class CLIP_LORA_PURE(nn.Module):
                         (f"block{layer_id:02d}.proj.weight", target_proj, "weight", lp_proj)
                     )
 
+    def _inject_effort_into_visual_attention(self) -> None:
+        """Inject Effort (ICML 2025 Oral) SVD residual subspace orthogonal parametrization."""
+        blocks = self._find_transformer_blocks()
+        if blocks is None:
+            return
+
+        for li, blk in enumerate(blocks):
+            layer_id = li + 1
+            attn_layer = getattr(blk, "attn", None)
+            if attn_layer is None:
+                continue
+
+            if isinstance(attn_layer, nn.MultiheadAttention):
+                if hasattr(attn_layer, "in_proj_weight") and attn_layer.in_proj_weight is not None:
+                    ep = EffortSVDParametrization(
+                        weight_init=attn_layer.in_proj_weight.detach(),
+                        r_res=self.effort_r,
+                        k_main=self.effort_k_main,
+                        s_floor=self.effort_s_floor,
+                        split_qkv=True,
+                        qkv_set=self.lora_qkv_set,
+                    )
+                    ep.layer_id = layer_id
+                    ep.lora_name = "in_proj_weight"
+                    parametrize.register_parametrization(attn_layer, "in_proj_weight", ep)
+                    self._lora_params.append(ep)
+                    self._lora_records.append(
+                        (f"block{layer_id:02d}.in_proj_weight", attn_layer, "in_proj_weight", ep)
+                    )
+
+                if self.lora_apply_out_proj and hasattr(attn_layer, "out_proj"):
+                    target_out = attn_layer.out_proj
+                    ep_out = EffortSVDParametrization(
+                        weight_init=target_out.weight.detach(),
+                        r_res=self.effort_r,
+                        k_main=self.effort_k_main,
+                        s_floor=self.effort_s_floor,
+                        split_qkv=False,
+                    )
+                    ep_out.layer_id = layer_id
+                    ep_out.lora_name = "out_proj.weight"
+                    parametrize.register_parametrization(target_out, "weight", ep_out)
+                    self._lora_params.append(ep_out)
+                    self._lora_records.append(
+                        (f"block{layer_id:02d}.out_proj.weight", target_out, "weight", ep_out)
+                    )
+
+            elif hasattr(attn_layer, "qkv") and isinstance(attn_layer.qkv, nn.Linear):
+                target_linear = attn_layer.qkv
+                ep = EffortSVDParametrization(
+                    weight_init=target_linear.weight.detach(),
+                    r_res=self.effort_r,
+                    k_main=self.effort_k_main,
+                    s_floor=self.effort_s_floor,
+                    split_qkv=True,
+                    qkv_set=self.lora_qkv_set,
+                )
+                ep.layer_id = layer_id
+                ep.lora_name = "qkv.weight"
+                parametrize.register_parametrization(target_linear, "weight", ep)
+                self._lora_params.append(ep)
+                self._lora_records.append(
+                    (f"block{layer_id:02d}.qkv.weight", target_linear, "weight", ep)
+                )
+
+                if self.lora_apply_out_proj and hasattr(attn_layer, "proj") and isinstance(attn_layer.proj, nn.Linear):
+                    target_proj = attn_layer.proj
+                    ep_proj = EffortSVDParametrization(
+                        weight_init=target_proj.weight.detach(),
+                        r_res=self.effort_r,
+                        k_main=self.effort_k_main,
+                        s_floor=self.effort_s_floor,
+                        split_qkv=False,
+                    )
+                    ep_proj.layer_id = layer_id
+                    ep_proj.lora_name = "proj.weight"
+                    parametrize.register_parametrization(target_proj, "weight", ep_proj)
+                    self._lora_params.append(ep_proj)
+                    self._lora_records.append(
+                        (f"block{layer_id:02d}.proj.weight", target_proj, "weight", ep_proj)
+                    )
+
     def _inject_layer_loop_lora_into_visual_attention(self) -> None:
         """Inject Plan B Weight-Tied Layer-Looped LoRA across `loop_groups` depth stages."""
         blocks = self._find_transformer_blocks()
@@ -484,6 +584,88 @@ class CLIP_LORA_PURE(nn.Module):
                     self._lora_params.append(lp_proj)
                     self._lora_records.append(
                         (f"block{layer_id:02d}.proj.weight", target_proj, "weight", lp_proj)
+                    )
+
+    def _inject_effort_into_visual_attention(self) -> None:
+        """Inject Effort (ICML 2025 Oral) SVD residual subspace orthogonal parametrization."""
+        blocks = self._find_transformer_blocks()
+        if blocks is None:
+            return
+
+        for li, blk in enumerate(blocks):
+            layer_id = li + 1
+            attn_layer = getattr(blk, "attn", None)
+            if attn_layer is None:
+                continue
+
+            if isinstance(attn_layer, nn.MultiheadAttention):
+                if hasattr(attn_layer, "in_proj_weight") and attn_layer.in_proj_weight is not None:
+                    ep = EffortSVDParametrization(
+                        weight_init=attn_layer.in_proj_weight.detach(),
+                        r_res=self.effort_r,
+                        k_main=self.effort_k_main,
+                        s_floor=self.effort_s_floor,
+                        split_qkv=True,
+                        qkv_set=self.lora_qkv_set,
+                    )
+                    ep.layer_id = layer_id
+                    ep.lora_name = "in_proj_weight"
+                    parametrize.register_parametrization(attn_layer, "in_proj_weight", ep)
+                    self._lora_params.append(ep)
+                    self._lora_records.append(
+                        (f"block{layer_id:02d}.in_proj_weight", attn_layer, "in_proj_weight", ep)
+                    )
+
+                if self.lora_apply_out_proj and hasattr(attn_layer, "out_proj"):
+                    target_out = attn_layer.out_proj
+                    ep_out = EffortSVDParametrization(
+                        weight_init=target_out.weight.detach(),
+                        r_res=self.effort_r,
+                        k_main=self.effort_k_main,
+                        s_floor=self.effort_s_floor,
+                        split_qkv=False,
+                    )
+                    ep_out.layer_id = layer_id
+                    ep_out.lora_name = "out_proj.weight"
+                    parametrize.register_parametrization(target_out, "weight", ep_out)
+                    self._lora_params.append(ep_out)
+                    self._lora_records.append(
+                        (f"block{layer_id:02d}.out_proj.weight", target_out, "weight", ep_out)
+                    )
+
+            elif hasattr(attn_layer, "qkv") and isinstance(attn_layer.qkv, nn.Linear):
+                target_linear = attn_layer.qkv
+                ep = EffortSVDParametrization(
+                    weight_init=target_linear.weight.detach(),
+                    r_res=self.effort_r,
+                    k_main=self.effort_k_main,
+                    s_floor=self.effort_s_floor,
+                    split_qkv=True,
+                    qkv_set=self.lora_qkv_set,
+                )
+                ep.layer_id = layer_id
+                ep.lora_name = "qkv.weight"
+                parametrize.register_parametrization(target_linear, "weight", ep)
+                self._lora_params.append(ep)
+                self._lora_records.append(
+                    (f"block{layer_id:02d}.qkv.weight", target_linear, "weight", ep)
+                )
+
+                if self.lora_apply_out_proj and hasattr(attn_layer, "proj") and isinstance(attn_layer.proj, nn.Linear):
+                    target_proj = attn_layer.proj
+                    ep_proj = EffortSVDParametrization(
+                        weight_init=target_proj.weight.detach(),
+                        r_res=self.effort_r,
+                        k_main=self.effort_k_main,
+                        s_floor=self.effort_s_floor,
+                        split_qkv=False,
+                    )
+                    ep_proj.layer_id = layer_id
+                    ep_proj.lora_name = "proj.weight"
+                    parametrize.register_parametrization(target_proj, "weight", ep_proj)
+                    self._lora_params.append(ep_proj)
+                    self._lora_records.append(
+                        (f"block{layer_id:02d}.proj.weight", target_proj, "weight", ep_proj)
                     )
 
     def _inject_looped_lora_into_visual_attention(self) -> None:
@@ -1110,6 +1292,8 @@ class CLIP_LORA_PURE(nn.Module):
             "hydra_shallow_blocks": self.hydra_shallow_blocks if self.lora_type == "hydra" else 0,
             "flat_rho": self.flat_rho,
             "flat_prob": self.flat_prob if self.flat_rho > 0.0 else 0.0,
+            "effort_r": self.effort_r if self.lora_type == "effort" else 0,
+            "effort_k_main": self.effort_k_main if self.lora_type == "effort" else 0,
         }
 
     @staticmethod
@@ -1316,6 +1500,28 @@ class CLIP_LORA_PURE(nn.Module):
                         visual_loss["hydra_div_loss"] = div_loss.detach()
                         hydra_stats["div_loss"] = round(float(div_loss.detach().item()), 5)
                 self._last_hydra_stats = hydra_stats
+            if self.lora_type == "effort" and self.training and self.tune_mode == "lora":
+                orth_terms = []
+                ksv_terms = []
+                for _tag, mod, attr, lp in self._lora_records:
+                    if isinstance(lp, EffortSVDParametrization):
+                        w0 = getattr(mod.parametrizations, attr).original
+                        o_l, k_l = lp.regularization_losses(w0)
+                        orth_terms.append(o_l)
+                        ksv_terms.append(k_l)
+                if orth_terms:
+                    eff_orth = torch.stack(orth_terms).mean()
+                    eff_ksv = torch.stack(ksv_terms).mean()
+                    if self.effort_orth_weight > 0.0:
+                        total_loss = total_loss + self.effort_orth_weight * eff_orth.to(dtype=total_loss.dtype)
+                    if self.effort_ksv_weight > 0.0:
+                        total_loss = total_loss + self.effort_ksv_weight * eff_ksv.to(dtype=total_loss.dtype)
+                    visual_loss["effort_orth_loss"] = eff_orth.detach()
+                    visual_loss["effort_ksv_loss"] = eff_ksv.detach()
+                    self._last_effort_stats = {
+                        "orth_loss": round(float(eff_orth.detach().item()), 6),
+                        "ksv_loss": round(float(eff_ksv.detach().item()), 6),
+                    }
             visual_loss["total_loss"] = total_loss.detach()
             out["backward_loss"] = total_loss
             out["loss"] = total_loss
