@@ -1831,6 +1831,133 @@ class TestEndToEndSyntheticPipeline(unittest.TestCase):
                 self.assertIsNotNone(p.grad, msg=f"Missing hier grad on {n}")
                 self.assertTrue(torch.isfinite(p.grad).all(), msg=f"Non-finite hier grad on {n}")
 
+    def test_spectral_effort_fa_molr_hybrid(self):
+        """Verify Stage 1.3 Spectral-Effort FA-MoLR (Shallow Effort SVD + Deep Tail-SVD FA-MoLR + k-orth)."""
+        torch.manual_seed(77)
+        model = CLIP_LORA_PURE(
+            name="ViT-Tiny-Test",
+            lora_type="fa_molr",
+            lora_r=4,
+            lora_alpha=8.0,
+            molr_max_steps=3,
+            fa_shallow_blocks=1,
+            fa_shallow_groups=1,
+            fa_deep_groups=0,
+            fa_shallow_effort=True,
+            fa_deep_tail_svd_init=True,
+            effort_r=4,
+            effort_k_main=16,
+            effort_orth_weight=0.10,
+            effort_ksv_weight=0.02,
+            effort_s_floor=0.10,
+            spectral_orth_weight=0.15,
+            spectral_orth_k=16,
+            label_smoothing=0.05,
+            pretrained=False,
+        )
+        summary = model.parameter_summary()
+        self.assertTrue(summary["fa_shallow_effort"])
+        self.assertTrue(summary["fa_deep_tail_svd_init"])
+        self.assertEqual(summary["effort_r"], 4)
+        self.assertEqual(summary["molr_max_steps"], 3)
+        self.assertEqual(model.spectral_orth_reg.num_layers, 2)  # Only deep block (2 modules)
+
+        # 1. Exact Step-0 zero delta on ALL layers (shallow Effort + deep FA-MoLR)
+        deltas_0 = list(model.iter_attention_weights())
+        self.assertEqual(len(deltas_0), 4)
+        for tag, w0, dw in deltas_0:
+            self.assertEqual(tuple(w0.shape), tuple(dw.shape))
+            self.assertLess(float(dw.abs().max().item()), 1e-6, msg=f"Non-zero Step-0 delta on {tag}")
+
+        # 2. Deep branch A starts strictly orthogonal to top-16 right singular subspace (leak_R ~ 0)
+        _orth_l0, orth_s0 = model.spectral_orth_reg(model._extract_lora_factor_pairs())
+        self.assertLess(orth_s0["leak_R"], 1e-5, msg=f"Tail-SVD A leaked into top-k: {orth_s0}")
+
+        # 3. 2 training steps: both Effort losses AND Deep spectral_orth loss fire with finite grads
+        x = torch.randn(4, 3, 224, 224)
+        y = torch.tensor([0.0, 1.0, 0.0, 1.0])
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=2e-3)
+        model.train()
+        for step in range(2):
+            opt.zero_grad(set_to_none=True)
+            out = model(image=x, label=y)
+            self.assertIn("effort_orth_loss", out["visual_loss"])
+            self.assertIn("effort_ksv_loss", out["visual_loss"])
+            self.assertIn("orth_loss", out["visual_loss"])
+            out["backward_loss"].backward()
+            for n, p in model.named_parameters():
+                if p.requires_grad:
+                    self.assertIsNotNone(p.grad, msg=f"Step {step} missing grad on {n}")
+                    self.assertTrue(torch.isfinite(p.grad).all(), msg=f"Step {step} non-finite grad on {n}")
+                else:
+                    self.assertIsNone(p.grad, msg=f"Frozen leak on {n}")
+            opt.step()
+            model.update_molr_thresholds(distributed=False)
+
+        # 4. Offline spectral extraction recovers all 4 attention deltas cleanly
+        pairs = extract_attention_deltas_from_sica_state(model.state_dict(), lora_alpha=8.0, lora_r=4)
+        self.assertEqual(len(pairs), 4)
+        for _tag, w0, dw in pairs:
+            self.assertEqual(tuple(w0.shape), tuple(dw.shape))
+            self.assertGreater(float(dw.abs().sum().item()), 0.0)
+
+        # 5. Elastic inference Step=0 & strict checkpoint reload parity
+        model.eval()
+        with torch.no_grad():
+            expected_logit = model(image=x)["logit"]
+        model.set_molr_inference_steps(0)
+        with torch.no_grad():
+            step0_logit = model(image=x)["logit"]
+        self.assertTrue(torch.isfinite(step0_logit).all())
+        model.set_molr_inference_steps(3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "se_molr.pth"
+            torch.save(
+                {
+                    "model": model.state_dict(),
+                    "epoch": 0,
+                    "config": {
+                        "model_name": "ViT-Tiny-Test",
+                        "lora_type": "fa_molr",
+                        "lora_r": 4,
+                        "lora_alpha": 8.0,
+                        "molr_max_steps": 3,
+                        "fa_shallow_blocks": 1,
+                        "fa_shallow_groups": 1,
+                        "fa_deep_groups": 0,
+                        "fa_shallow_effort": True,
+                        "fa_deep_tail_svd_init": True,
+                        "effort_r": 4,
+                        "effort_k_main": 16,
+                        "effort_orth_weight": 0.10,
+                        "effort_ksv_weight": 0.02,
+                        "effort_s_floor": 0.10,
+                        "tune_mode": "lora",
+                    },
+                },
+                ckpt,
+            )
+            audit = verify_checkpoint(ckpt)
+            self.assertTrue(audit["passed"])
+            self.assertEqual(audit["trainable_lora_plus_fc_elements"], summary["trainable"])
+            reloaded = load_model_from_checkpoint(
+                checkpoint_path=str(ckpt),
+                model_name="",
+                lora_r=None,
+                lora_alpha=None,
+                lora_qkv="",
+                lora_apply_out_proj=None,
+                tune_mode="",
+                clip_weight_path="",
+                clip_cache_dir="",
+                pretrained=False,
+                device=torch.device("cpu"),
+            )
+            with torch.no_grad():
+                got_logit = reloaded(image=x)["logit"]
+            self.assertTrue(torch.allclose(expected_logit, got_logit, atol=1e-6))
+
 
 if __name__ == "__main__":
     unittest.main()

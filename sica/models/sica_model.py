@@ -14,6 +14,7 @@ Key design (Section 4.2 & Appendix E.1):
 from __future__ import annotations
 
 import contextlib
+import math
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -90,6 +91,8 @@ class CLIP_LORA_PURE(nn.Module):
         fa_spatial_conv: bool = True,
         fa_anchor_init: float = 0.5,
         fa_global_budget: bool = True,
+        fa_shallow_effort: bool = False,
+        fa_deep_tail_svd_init: bool = False,
         label_smoothing: float = 0.0,
         use_patch_mil: bool = False,
         patch_mil_topk: int = 16,
@@ -181,6 +184,8 @@ class CLIP_LORA_PURE(nn.Module):
         self.fa_spatial_conv = bool(fa_spatial_conv)
         self.fa_anchor_init = float(fa_anchor_init)
         self.fa_global_budget = bool(fa_global_budget)
+        self.fa_shallow_effort = bool(fa_shallow_effort)
+        self.fa_deep_tail_svd_init = bool(fa_deep_tail_svd_init)
         if not (0.0 <= float(label_smoothing) < 0.5):
             raise ValueError(f"label_smoothing must be in [0.0, 0.5), got {label_smoothing}")
         self.label_smoothing = float(label_smoothing)
@@ -299,6 +304,10 @@ class CLIP_LORA_PURE(nn.Module):
                 self._inject_effort_into_visual_attention()
             else:
                 self._inject_looped_lora_into_visual_attention()
+
+        self._has_effort_modules = any(
+            isinstance(lp, EffortSVDParametrization) for lp in self._lora_params
+        )
 
         self.tune_mode: str = ""
         self.set_tune_mode(tune_mode)
@@ -901,6 +910,21 @@ class CLIP_LORA_PURE(nn.Module):
 
         route_cursor = 0
 
+        def _init_branch_tail_svd(branch: FAMoLRBranch, w0: torch.Tensor) -> None:
+            if not self.fa_deep_tail_svd_init or branch.A is None:
+                return
+            with torch.no_grad():
+                _u, _s, vh = torch.linalg.svd(w0.detach().to(dtype=torch.float32, device="cpu"), full_matrices=False)
+                r_eff = min(int(branch.r), int(vh.shape[0]))
+                tail = vh[-r_eff:, :].contiguous()
+                # Match Kaiming-uniform(a=sqrt(5)) row L2 norm (1 / sqrt(3)) while starting 100%
+                # orthogonal to CLIP's top principal right singular subspace.
+                tail = tail / math.sqrt(3.0)
+                if r_eff < branch.r:
+                    branch.A[:r_eff].copy_(tail.to(device=branch.A.device, dtype=branch.A.dtype))
+                else:
+                    branch.A.copy_(tail.to(device=branch.A.device, dtype=branch.A.dtype))
+
         def _make_fa_branch(
             layer_id: int,
             out_f: int,
@@ -910,6 +934,7 @@ class CLIP_LORA_PURE(nn.Module):
             attr: str,
             name: str,
             shared_basis: Optional[SharedLoRABasis],
+            w0_init: Optional[torch.Tensor] = None,
         ) -> FAMoLRBranch:
             nonlocal route_cursor
             branch = FAMoLRBranch(
@@ -925,6 +950,8 @@ class CLIP_LORA_PURE(nn.Module):
                 use_spatial_conv=self.fa_spatial_conv,
                 anchor_init=self.fa_anchor_init,
             )
+            if w0_init is not None:
+                _init_branch_tail_svd(branch, w0_init)
             route_cursor += 1
             branch.layer_id = layer_id
             branch.lora_name = name
@@ -937,62 +964,132 @@ class CLIP_LORA_PURE(nn.Module):
 
         for idx, layer_id, block, attn in targets:
             if idx < n_shallow:
-                # Shallow stage: weight-tied linear LoRA (no hard early exit, protects IMDL boundaries)
-                sg = (idx * shallow_groups) // n_shallow
-                if isinstance(attn, nn.MultiheadAttention):
-                    out_f, in_f = attn.in_proj_weight.shape
-                    row_mask = make_qkv_row_mask(out_f, self.lora_qkv_set)
-                    basis = _get_or_create_basis(f"shallow_g{sg}_in_proj", out_f, in_f, row_mask)
-                    lp = LayerLoopedLoRAParametrization(basis, use_layer_scale=True)
-                    lp.layer_id = layer_id
-                    lp.group_id = sg
-                    lp.lora_name = "in_proj_weight"
-                    parametrize.register_parametrization(attn, "in_proj_weight", lp)
-                    self._lora_params.append(lp)
-                    self._lora_records.append((f"block{layer_id:02d}.in_proj_weight", attn, "in_proj_weight", lp))
+                if self.fa_shallow_effort:
+                    # Shallow stage: high-stiffness Effort SVD residual subspace protecting low-level CLIP invariance
+                    if isinstance(attn, nn.MultiheadAttention):
+                        ep = EffortSVDParametrization(
+                            weight_init=attn.in_proj_weight.detach(),
+                            r_res=self.effort_r,
+                            k_main=self.effort_k_main,
+                            s_floor=self.effort_s_floor,
+                            split_qkv=True,
+                            qkv_set=self.lora_qkv_set,
+                        )
+                        ep.layer_id = layer_id
+                        ep.lora_name = "in_proj_weight"
+                        ep.effort_orth_weight = self.effort_orth_weight
+                        parametrize.register_parametrization(attn, "in_proj_weight", ep)
+                        self._lora_params.append(ep)
+                        self._lora_records.append((f"block{layer_id:02d}.in_proj_weight", attn, "in_proj_weight", ep))
 
-                    if self.lora_apply_out_proj and hasattr(attn, "out_proj"):
-                        target_out = attn.out_proj
-                        basis_out = _get_or_create_basis(
-                            f"shallow_g{sg}_out_proj", target_out.out_features, target_out.in_features, None
+                        if self.lora_apply_out_proj and hasattr(attn, "out_proj"):
+                            target_out = attn.out_proj
+                            ep_out = EffortSVDParametrization(
+                                weight_init=target_out.weight.detach(),
+                                r_res=self.effort_r,
+                                k_main=self.effort_k_main,
+                                s_floor=self.effort_s_floor,
+                                split_qkv=False,
+                            )
+                            ep_out.layer_id = layer_id
+                            ep_out.lora_name = "out_proj.weight"
+                            ep_out.effort_orth_weight = self.effort_orth_weight
+                            parametrize.register_parametrization(target_out, "weight", ep_out)
+                            self._lora_params.append(ep_out)
+                            self._lora_records.append(
+                                (f"block{layer_id:02d}.out_proj.weight", target_out, "weight", ep_out)
+                            )
+                    else:
+                        target_qkv = attn.qkv
+                        ep = EffortSVDParametrization(
+                            weight_init=target_qkv.weight.detach(),
+                            r_res=self.effort_r,
+                            k_main=self.effort_k_main,
+                            s_floor=self.effort_s_floor,
+                            split_qkv=True,
+                            qkv_set=self.lora_qkv_set,
                         )
-                        lp_out = LayerLoopedLoRAParametrization(basis_out, use_layer_scale=True)
-                        lp_out.layer_id = layer_id
-                        lp_out.group_id = sg
-                        lp_out.lora_name = "out_proj.weight"
-                        parametrize.register_parametrization(target_out, "weight", lp_out)
-                        self._lora_params.append(lp_out)
-                        self._lora_records.append(
-                            (f"block{layer_id:02d}.out_proj.weight", target_out, "weight", lp_out)
-                        )
+                        ep.layer_id = layer_id
+                        ep.lora_name = "qkv.weight"
+                        ep.effort_orth_weight = self.effort_orth_weight
+                        parametrize.register_parametrization(target_qkv, "weight", ep)
+                        self._lora_params.append(ep)
+                        self._lora_records.append((f"block{layer_id:02d}.qkv.weight", target_qkv, "weight", ep))
+
+                        if self.lora_apply_out_proj and hasattr(attn, "proj") and isinstance(attn.proj, nn.Linear):
+                            target_proj = attn.proj
+                            ep_proj = EffortSVDParametrization(
+                                weight_init=target_proj.weight.detach(),
+                                r_res=self.effort_r,
+                                k_main=self.effort_k_main,
+                                s_floor=self.effort_s_floor,
+                                split_qkv=False,
+                            )
+                            ep_proj.layer_id = layer_id
+                            ep_proj.lora_name = "proj.weight"
+                            ep_proj.effort_orth_weight = self.effort_orth_weight
+                            parametrize.register_parametrization(target_proj, "weight", ep_proj)
+                            self._lora_params.append(ep_proj)
+                            self._lora_records.append(
+                                (f"block{layer_id:02d}.proj.weight", target_proj, "weight", ep_proj)
+                            )
                 else:
-                    target_qkv = attn.qkv
-                    row_mask = make_qkv_row_mask(target_qkv.out_features, self.lora_qkv_set)
-                    basis = _get_or_create_basis(
-                        f"shallow_g{sg}_qkv", target_qkv.out_features, target_qkv.in_features, row_mask
-                    )
-                    lp = LayerLoopedLoRAParametrization(basis, use_layer_scale=True)
-                    lp.layer_id = layer_id
-                    lp.group_id = sg
-                    lp.lora_name = "qkv.weight"
-                    parametrize.register_parametrization(target_qkv, "weight", lp)
-                    self._lora_params.append(lp)
-                    self._lora_records.append((f"block{layer_id:02d}.qkv.weight", target_qkv, "weight", lp))
+                    # Shallow stage: weight-tied linear LoRA (no hard early exit, protects IMDL boundaries)
+                    sg = (idx * shallow_groups) // n_shallow
+                    if isinstance(attn, nn.MultiheadAttention):
+                        out_f, in_f = attn.in_proj_weight.shape
+                        row_mask = make_qkv_row_mask(out_f, self.lora_qkv_set)
+                        basis = _get_or_create_basis(f"shallow_g{sg}_in_proj", out_f, in_f, row_mask)
+                        lp = LayerLoopedLoRAParametrization(basis, use_layer_scale=True)
+                        lp.layer_id = layer_id
+                        lp.group_id = sg
+                        lp.lora_name = "in_proj_weight"
+                        parametrize.register_parametrization(attn, "in_proj_weight", lp)
+                        self._lora_params.append(lp)
+                        self._lora_records.append((f"block{layer_id:02d}.in_proj_weight", attn, "in_proj_weight", lp))
 
-                    if self.lora_apply_out_proj and hasattr(attn, "proj") and isinstance(attn.proj, nn.Linear):
-                        target_proj = attn.proj
-                        basis_p = _get_or_create_basis(
-                            f"shallow_g{sg}_proj", target_proj.out_features, target_proj.in_features, None
+                        if self.lora_apply_out_proj and hasattr(attn, "out_proj"):
+                            target_out = attn.out_proj
+                            basis_out = _get_or_create_basis(
+                                f"shallow_g{sg}_out_proj", target_out.out_features, target_out.in_features, None
+                            )
+                            lp_out = LayerLoopedLoRAParametrization(basis_out, use_layer_scale=True)
+                            lp_out.layer_id = layer_id
+                            lp_out.group_id = sg
+                            lp_out.lora_name = "out_proj.weight"
+                            parametrize.register_parametrization(target_out, "weight", lp_out)
+                            self._lora_params.append(lp_out)
+                            self._lora_records.append(
+                                (f"block{layer_id:02d}.out_proj.weight", target_out, "weight", lp_out)
+                            )
+                    else:
+                        target_qkv = attn.qkv
+                        row_mask = make_qkv_row_mask(target_qkv.out_features, self.lora_qkv_set)
+                        basis = _get_or_create_basis(
+                            f"shallow_g{sg}_qkv", target_qkv.out_features, target_qkv.in_features, row_mask
                         )
-                        lp_proj = LayerLoopedLoRAParametrization(basis_p, use_layer_scale=True)
-                        lp_proj.layer_id = layer_id
-                        lp_proj.group_id = sg
-                        lp_proj.lora_name = "proj.weight"
-                        parametrize.register_parametrization(target_proj, "weight", lp_proj)
-                        self._lora_params.append(lp_proj)
-                        self._lora_records.append(
-                            (f"block{layer_id:02d}.proj.weight", target_proj, "weight", lp_proj)
-                        )
+                        lp = LayerLoopedLoRAParametrization(basis, use_layer_scale=True)
+                        lp.layer_id = layer_id
+                        lp.group_id = sg
+                        lp.lora_name = "qkv.weight"
+                        parametrize.register_parametrization(target_qkv, "weight", lp)
+                        self._lora_params.append(lp)
+                        self._lora_records.append((f"block{layer_id:02d}.qkv.weight", target_qkv, "weight", lp))
+
+                        if self.lora_apply_out_proj and hasattr(attn, "proj") and isinstance(attn.proj, nn.Linear):
+                            target_proj = attn.proj
+                            basis_p = _get_or_create_basis(
+                                f"shallow_g{sg}_proj", target_proj.out_features, target_proj.in_features, None
+                            )
+                            lp_proj = LayerLoopedLoRAParametrization(basis_p, use_layer_scale=True)
+                            lp_proj.layer_id = layer_id
+                            lp_proj.group_id = sg
+                            lp_proj.lora_name = "proj.weight"
+                            parametrize.register_parametrization(target_proj, "weight", lp_proj)
+                            self._lora_params.append(lp_proj)
+                            self._lora_records.append(
+                                (f"block{layer_id:02d}.proj.weight", target_proj, "weight", lp_proj)
+                            )
             else:
                 # Mid-deep stage: Forensics-Aware MoLR branches
                 deep_idx = idx - n_shallow
@@ -1006,7 +1103,15 @@ class CLIP_LORA_PURE(nn.Module):
                         else None
                     )
                     in_branch = _make_fa_branch(
-                        layer_id, out_f, in_f, row_mask, attn, "in_proj_weight", "in_proj_weight", in_basis
+                        layer_id,
+                        out_f,
+                        in_f,
+                        row_mask,
+                        attn,
+                        "in_proj_weight",
+                        "in_proj_weight",
+                        in_basis,
+                        w0_init=attn.in_proj_weight.detach(),
                     )
                     out_branch = None
                     if self.lora_apply_out_proj:
@@ -1025,6 +1130,7 @@ class CLIP_LORA_PURE(nn.Module):
                             "weight",
                             "out_proj.weight",
                             out_basis,
+                            w0_init=proj.weight.detach(),
                         )
                     block.attn = MoLRMultiheadAttention(attn, in_branch, out_branch)
                 else:
@@ -1036,7 +1142,15 @@ class CLIP_LORA_PURE(nn.Module):
                         else None
                     )
                     branch = _make_fa_branch(
-                        layer_id, proj.out_features, proj.in_features, row_mask, proj, "weight", "qkv.weight", qkv_basis
+                        layer_id,
+                        proj.out_features,
+                        proj.in_features,
+                        row_mask,
+                        proj,
+                        "weight",
+                        "qkv.weight",
+                        qkv_basis,
+                        w0_init=proj.weight.detach(),
                     )
                     attn.qkv = MoLRLinear(proj, branch)
                     if self.lora_apply_out_proj:
@@ -1057,6 +1171,7 @@ class CLIP_LORA_PURE(nn.Module):
                             "weight",
                             "proj.weight",
                             out_basis,
+                            w0_init=proj_out.weight.detach(),
                         )
                         attn.proj = MoLRLinear(proj_out, branch_out)
 
@@ -1245,19 +1360,24 @@ class CLIP_LORA_PURE(nn.Module):
     def _init_spectral_orth_regularizer(self) -> None:
         weight_records: List[Tuple[str, torch.Tensor]] = []
         for tag, mod, attr, lp in self._lora_records:
+            if isinstance(lp, EffortSVDParametrization):
+                continue
             if isinstance(lp, (LoRAParametrization, LayerLoopedLoRAParametrization)):
                 w0 = getattr(mod.parametrizations, attr).original
             else:
                 w0 = getattr(mod, attr)
             weight_records.append((tag, w0))
-        self.spectral_orth_reg = SpectralOrthogonalRegularizer(
-            weight_records=weight_records,
-            top_k=self.spectral_orth_k,
-        )
+        if weight_records:
+            self.spectral_orth_reg = SpectralOrthogonalRegularizer(
+                weight_records=weight_records,
+                top_k=self.spectral_orth_k,
+            )
 
     def _extract_lora_factor_pairs(self) -> List[Tuple[torch.Tensor, torch.Tensor]]:
         pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
         for _tag, _mod, _attr, lp in self._lora_records:
+            if isinstance(lp, EffortSVDParametrization):
+                continue
             if isinstance(lp, LayerLoopedLoRAParametrization):
                 a_mat = lp.basis.A
                 b_mat = lp.basis.B
@@ -1284,7 +1404,7 @@ class CLIP_LORA_PURE(nn.Module):
     def iter_attention_weights(self):
         """Yield (tag, W0_original, delta_W) for every visual attention linear layer."""
         for tag, mod, attr, lp in self._lora_records:
-            if isinstance(lp, (LoRAParametrization, LayerLoopedLoRAParametrization)):
+            if isinstance(lp, (LoRAParametrization, LayerLoopedLoRAParametrization, EffortSVDParametrization)):
                 orig_param = getattr(mod.parametrizations, attr).original
                 W0 = orig_param.detach().float()
                 dW = lp.delta_weight().detach().float()
@@ -1348,6 +1468,8 @@ class CLIP_LORA_PURE(nn.Module):
             "molr_max_steps": self.molr_max_steps if self.lora_type in {"molr", "fa_molr"} else 0,
             "fa_shallow_blocks": self.fa_shallow_blocks if self.lora_type == "fa_molr" else 0,
             "fa_deep_groups": self.fa_deep_groups if self.lora_type == "fa_molr" else 0,
+            "fa_shallow_effort": self.fa_shallow_effort if self.lora_type == "fa_molr" else False,
+            "fa_deep_tail_svd_init": self.fa_deep_tail_svd_init if self.lora_type == "fa_molr" else False,
             "use_patch_mil": self.use_patch_mil,
             "patch_mil_topk": self.patch_mil_topk if self.use_patch_mil else 0,
             "spectral_orth_weight": self.spectral_orth_weight,
@@ -1360,8 +1482,8 @@ class CLIP_LORA_PURE(nn.Module):
             "hydra_shallow_blocks": self.hydra_shallow_blocks if self.lora_type == "hydra" else 0,
             "flat_rho": self.flat_rho,
             "flat_prob": self.flat_prob if self.flat_rho > 0.0 else 0.0,
-            "effort_r": self.effort_r if self.lora_type == "effort" else 0,
-            "effort_k_main": self.effort_k_main if self.lora_type == "effort" else 0,
+            "effort_r": self.effort_r if self._has_effort_modules else 0,
+            "effort_k_main": self.effort_k_main if self._has_effort_modules else 0,
             "effort_shallow_blocks": self.effort_shallow_blocks if self.lora_type == "effort" else 0,
         }
 
@@ -1569,7 +1691,7 @@ class CLIP_LORA_PURE(nn.Module):
                         visual_loss["hydra_div_loss"] = div_loss.detach()
                         hydra_stats["div_loss"] = round(float(div_loss.detach().item()), 5)
                 self._last_hydra_stats = hydra_stats
-            if self.lora_type == "effort" and self.training and self.tune_mode == "lora":
+            if self._has_effort_modules and self.training and self.tune_mode == "lora":
                 orth_terms = []
                 weighted_orth_terms = []
                 ksv_terms = []

@@ -51,6 +51,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--no-fa-spatial-conv", action="store_true", default=False)
     p.add_argument("--fa-anchor-init", type=float, default=None)
     p.add_argument("--no-fa-global-budget", action="store_true", default=False)
+    p.add_argument("--fa-shallow-effort", action="store_true", default=False)
+    p.add_argument("--fa-deep-tail-svd-init", action="store_true", default=False)
     p.add_argument("--label-smoothing", type=float, default=None)
     p.add_argument("--use-patch-mil", action="store_true", default=False)
     p.add_argument("--patch-mil-topk", type=int, default=None)
@@ -83,6 +85,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--effort-k-main-shallow", type=int, default=None)
     p.add_argument("--effort-s-floor-shallow", type=float, default=None)
     p.add_argument("--effort-orth-weight-shallow", type=float, default=None)
+    p.add_argument("--effort-lr-mult", type=float, default=None)
     p.add_argument("--loop-steps", type=int, default=None)
     p.add_argument("--loop-init-gamma", type=float, default=None)
     p.add_argument("--loop-activation", type=str, choices=["gelu", "silu", "relu", "tanh"], default=None)
@@ -199,6 +202,7 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         "effort_k_main_shallow": args.effort_k_main_shallow,
         "effort_s_floor_shallow": args.effort_s_floor_shallow,
         "effort_orth_weight_shallow": args.effort_orth_weight_shallow,
+        "effort_lr_mult": args.effort_lr_mult,
         "loop_steps": args.loop_steps,
         "loop_init_gamma": args.loop_init_gamma,
         "loop_activation": args.loop_activation,
@@ -251,6 +255,10 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         merged["fa_spatial_conv"] = False
     if args.no_fa_global_budget:
         merged["fa_global_budget"] = False
+    if args.fa_shallow_effort:
+        merged["fa_shallow_effort"] = True
+    if args.fa_deep_tail_svd_init:
+        merged["fa_deep_tail_svd_init"] = True
     if args.use_patch_mil:
         merged["use_patch_mil"] = True
     if args.use_multilayer_cls:

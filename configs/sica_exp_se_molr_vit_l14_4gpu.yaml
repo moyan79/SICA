@@ -1,0 +1,78 @@
+# Stage 1 Step 3 (Exploratory -> v4 Candidate): Spectral-Effort FA-MoLR (exp_se_molr)
+# Synthesizes the two strongest OOD paradigms discovered across 17 controlled runs,
+# explicitly guided by our shallow-vs-deep SVD spectral anatomy discovery:
+#   1. Shallow Blocks 1-8: High-stiffness Effort SVD residual subspace (r_res=6, k_main=256,
+#      s_floor=0.10, orth_w=0.10, ksv_w=0.02, effort_lr_mult=1.5) locking CLIP's top-256
+#      low-level visual subspace (target r256 >= 0.965, |dW| ~ 0.45) to preserve IMDL &
+#      unseen AIGC/Other invariance.
+#   2. Deep Blocks 9-24: Tail-SVD-initialized FA-MoLR (r=8, T=3, conflict router + 16x16
+#      spatial depthwise conv + global budget) with k=256 bi-directional spectral orthogonality
+#      (w=0.15), unleashing adaptive high-level forensic capacity for Deepfake / AIGC / Doc
+#      strictly inside CLIP's orthogonal residual subspace.
+#   3. Strict ~1.186M trainable params, Block-24 single [CLS] readout, Step=0 lossless mergeable.
+
+model_name: ViT-L/14
+num_classes: 1
+tune_mode: lora
+lora_type: fa_molr
+lora_r: 8
+lora_alpha: 16.0
+lora_qkv: qkv
+lora_apply_out_proj: true
+
+# FA-MoLR deep adaptive recursion (Blocks 9-24)
+molr_max_steps: 3
+molr_threshold_lr: 0.001
+fa_shallow_blocks: 8
+fa_shallow_groups: 8
+fa_deep_groups: 0
+fa_conflict_router: true
+fa_spatial_conv: true
+fa_anchor_init: 0.5
+fa_global_budget: true
+fa_shallow_effort: true
+fa_deep_tail_svd_init: true
+
+# Shallow Blocks 1-8 Effort SVD residual subspace
+effort_r: 6
+effort_k_main: 256
+effort_orth_weight: 0.10
+effort_ksv_weight: 0.02
+effort_s_floor: 0.10
+effort_lr_mult: 1.5
+
+# Deep Blocks 9-24 bi-directional k=256 spectral orthogonality
+spectral_orth_weight: 0.15
+spectral_orth_k: 256
+
+label_smoothing: 0.05
+pretrained: true
+
+# Data (paths injected from env.sh)
+image_size: 224
+norm_type: clip
+domain_mode: unified
+target_domain: ""
+
+# Optimization (4x A40 DDP -> global_batch = 96, 10 epochs, seed = 42)
+epochs: 10
+batch_size: 24
+val_batch_size: 64
+accum_iter: 1
+lr: 0.0001
+min_lr: 0.00001
+warmup_epochs: 0.5
+weight_decay: 0.05
+betas: [0.9, 0.999]
+max_grad_norm: 1.0
+
+# Runtime
+seed: 42
+num_workers: 4
+use_amp: true
+val_every: 1
+log_interval: 50
+save_all_epochs: false
+save_epoch0: false
+select_metric: AUC
+output_dir: /mnt/data3/tianxin/SICA/outputs/train/sica_exp_se_molr_vit_l14_r6_k256_t3_4gpu_20261216

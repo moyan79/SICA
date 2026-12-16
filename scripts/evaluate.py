@@ -94,6 +94,8 @@ def load_model_from_checkpoint(
         fa_spatial_conv=bool(cfg.get("fa_spatial_conv", True)),
         fa_anchor_init=float(cfg.get("fa_anchor_init", 0.5)),
         fa_global_budget=bool(cfg.get("fa_global_budget", True)),
+        fa_shallow_effort=bool(cfg.get("fa_shallow_effort", False)),
+        fa_deep_tail_svd_init=bool(cfg.get("fa_deep_tail_svd_init", False)),
         use_patch_mil=bool(cfg.get("use_patch_mil", False)),
         patch_mil_topk=int(cfg.get("patch_mil_topk", 16)),
         patch_mil_attn_dim=int(cfg.get("patch_mil_attn_dim", 16)),

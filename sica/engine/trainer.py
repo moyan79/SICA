@@ -65,6 +65,8 @@ class TrainConfig:
     fa_spatial_conv: bool = True
     fa_anchor_init: float = 0.5
     fa_global_budget: bool = True
+    fa_shallow_effort: bool = False
+    fa_deep_tail_svd_init: bool = False
     label_smoothing: float = 0.0
     use_patch_mil: bool = False
     patch_mil_topk: int = 16
@@ -97,6 +99,7 @@ class TrainConfig:
     effort_k_main_shallow: int = 0
     effort_s_floor_shallow: float = 0.0
     effort_orth_weight_shallow: float = -1.0
+    effort_lr_mult: float = 1.0
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -440,6 +443,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         fa_spatial_conv=cfg.fa_spatial_conv,
         fa_anchor_init=cfg.fa_anchor_init,
         fa_global_budget=cfg.fa_global_budget,
+        fa_shallow_effort=cfg.fa_shallow_effort,
+        fa_deep_tail_svd_init=cfg.fa_deep_tail_svd_init,
         label_smoothing=cfg.label_smoothing,
         use_patch_mil=cfg.use_patch_mil,
         patch_mil_topk=cfg.patch_mil_topk,
@@ -494,6 +499,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
 
     decay_params = []
     no_decay_params = []
+    effort_no_decay_params = []
+    effort_tokens = ("U_res", "Vh_res", "S_res")
     no_decay_tokens = (
         "router_weight",
         "conflict_weight",
@@ -509,18 +516,29 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         "Vh_res",
         "S_res",
     )
+    use_effort_lr_group = abs(float(cfg.effort_lr_mult) - 1.0) > 1e-9
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if p.ndim <= 1 or name.endswith(".bias") or any(tok in name for tok in no_decay_tokens):
+        if use_effort_lr_group and any(tok in name for tok in effort_tokens):
+            effort_no_decay_params.append(p)
+        elif p.ndim <= 1 or name.endswith(".bias") or any(tok in name for tok in no_decay_tokens):
             no_decay_params.append(p)
         else:
             decay_params.append(p)
-    trainable_params = decay_params + no_decay_params
+    trainable_params = decay_params + no_decay_params + effort_no_decay_params
     param_groups = [
-        {"params": decay_params, "weight_decay": cfg.weight_decay},
-        {"params": no_decay_params, "weight_decay": 0.0},
+        {"params": decay_params, "weight_decay": cfg.weight_decay, "lr_scale": 1.0},
+        {"params": no_decay_params, "weight_decay": 0.0, "lr_scale": 1.0},
     ]
+    if effort_no_decay_params:
+        param_groups.append(
+            {
+                "params": effort_no_decay_params,
+                "weight_decay": 0.0,
+                "lr_scale": float(cfg.effort_lr_mult),
+            }
+        )
     optimizer = torch.optim.AdamW(
         param_groups,
         lr=cfg.lr,

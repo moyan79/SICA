@@ -39,6 +39,8 @@ def main() -> None:
     p.add_argument("--no-fa-spatial-conv", action="store_true", default=False)
     p.add_argument("--fa-anchor-init", type=float, default=0.5)
     p.add_argument("--no-fa-global-budget", action="store_true", default=False)
+    p.add_argument("--fa-shallow-effort", action="store_true", default=False)
+    p.add_argument("--fa-deep-tail-svd-init", action="store_true", default=False)
     p.add_argument("--label-smoothing", type=float, default=0.0)
     p.add_argument("--use-patch-mil", action="store_true", default=False)
     p.add_argument("--patch-mil-topk", type=int, default=16)
@@ -105,6 +107,8 @@ def main() -> None:
         fa_spatial_conv=not args.no_fa_spatial_conv,
         fa_anchor_init=args.fa_anchor_init,
         fa_global_budget=not args.no_fa_global_budget,
+        fa_shallow_effort=args.fa_shallow_effort,
+        fa_deep_tail_svd_init=args.fa_deep_tail_svd_init,
         label_smoothing=args.label_smoothing,
         use_patch_mil=args.use_patch_mil,
         patch_mil_topk=args.patch_mil_topk,
