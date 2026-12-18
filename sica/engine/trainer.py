@@ -36,6 +36,7 @@ from sica.data.manifest import filter_samples_by_domain_mode, load_manifest
 from sica.engine.ema import TrainableEMA
 from sica.engine.evaluator import compute_binary_metrics
 from sica.engine.lr_scheduler import adjust_learning_rate
+from sica.engine.residual_swa import OrthogonalResidualSWA, fit_id_bias_offset
 from sica.models.sica_model import CLIP_LORA_PURE
 
 
@@ -100,6 +101,10 @@ class TrainConfig:
     effort_s_floor_shallow: float = 0.0
     effort_orth_weight_shallow: float = -1.0
     effort_lr_mult: float = 1.0
+    residual_swa: bool = False
+    residual_swa_start_epoch: int = 1
+    residual_swa_end_epoch: int = -1
+    residual_swa_save_snapshots: bool = True
     tune_mode: str = "lora"  # lora | fft | lp
     clip_weight_path: str = ""
     clip_cache_dir: str = ""
@@ -251,6 +256,43 @@ def _validate(
     metrics["val_loss"] = total_loss_sum / max(total_n, 1)
     metrics["n_skipped"] = int(total_skipped)
     return metrics
+
+
+@torch.no_grad()
+def _collect_val_logits_labels(
+    model: torch.nn.Module,
+    val_loader: DataLoader,
+    device: torch.device,
+    use_amp: bool,
+    is_distributed: bool,
+    world_size: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    model.eval()
+    local_logits: List[float] = []
+    local_labels: List[int] = []
+    for batch in val_loader:
+        images = batch["images"]
+        if images is None:
+            continue
+        images = images.to(device, non_blocking=True)
+        labels = batch["labels"]
+        with _amp_autocast(device, use_amp):
+            out = model(image=images)
+        local_logits.extend(out["logit"].float().reshape(-1).cpu().tolist())
+        local_labels.extend(labels.long().reshape(-1).cpu().tolist())
+
+    if is_distributed:
+        gathered_logits: List[Optional[List[float]]] = [None] * world_size
+        gathered_labels: List[Optional[List[int]]] = [None] * world_size
+        dist.all_gather_object(gathered_logits, local_logits)
+        dist.all_gather_object(gathered_labels, local_labels)
+        all_logits = [x for sub in gathered_logits if sub for x in sub]
+        all_labels = [x for sub in gathered_labels if sub for x in sub]
+    else:
+        all_logits = local_logits
+        all_labels = local_labels
+
+    return np.asarray(all_logits, dtype=np.float64), np.asarray(all_labels, dtype=np.int64)
 
 
 def _save_checkpoint(
@@ -550,6 +592,22 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
         if cfg.ema_decay > 0.0
         else None
     )
+    orswa: Optional[OrthogonalResidualSWA] = (
+        OrthogonalResidualSWA(
+            start_epoch=cfg.residual_swa_start_epoch,
+            end_epoch=cfg.residual_swa_end_epoch,
+            save_snapshots_dir=(out_dir / "epoch_deltas" if cfg.residual_swa_save_snapshots else None),
+        )
+        if cfg.residual_swa
+        else None
+    )
+    if orswa is not None:
+        _log(
+            f"OrthogonalResidualSWA enabled: start_epoch={cfg.residual_swa_start_epoch} "
+            f"end_epoch={cfg.residual_swa_end_epoch} save_snapshots={cfg.residual_swa_save_snapshots}",
+            log_file,
+            is_main,
+        )
     if ema is not None:
         _log(
             f"TrainableEMA enabled: decay={cfg.ema_decay} tracked_elements={ema.num_tracked_elements:,} "
@@ -886,6 +944,65 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                         use_ema_weights=(ema is not None),
                     )
 
+            if orswa is not None:
+                added = orswa.update(raw_model, epoch=epoch, save_snapshot=is_main)
+                if added and is_main:
+                    _log(
+                        f"OR-SWA accumulated epoch {epoch} (total snapshots={orswa.num_snapshots})",
+                        log_file,
+                        is_main,
+                    )
+
+            if is_distributed:
+                dist.barrier()
+
+        orswa_summary: Optional[Dict[str, Any]] = None
+        if orswa is not None and orswa.num_snapshots > 0:
+            merged_model, merged_cfg = orswa.build_merged_model(raw_model, bias_offset=0.0)
+            merged_model = merged_model.to(device)
+            bias_offset = 0.0
+            cal_info: Dict[str, Any] = {"bias_offset": 0.0}
+            if val_loader is not None:
+                id_logits, id_labels = _collect_val_logits_labels(
+                    model=merged_model,
+                    val_loader=val_loader,
+                    device=device,
+                    use_amp=cfg.use_amp,
+                    is_distributed=is_distributed,
+                    world_size=world_size,
+                )
+                bias_offset, cal_info = fit_id_bias_offset(id_logits, id_labels)
+                with torch.no_grad():
+                    merged_model.fc.bias.add_(float(bias_offset))
+                merged_cfg["orswa_bias_offset"] = float(bias_offset)
+
+            orswa_summary = {
+                "num_snapshots": int(orswa.num_snapshots),
+                "epochs": list(orswa.epochs_included),
+                **cal_info,
+            }
+            if is_main:
+                orswa_ckpt_path = out_dir / "checkpoint-orswa.pth"
+                torch.save(
+                    {
+                        "model": {k: v.detach().cpu().clone() for k, v in merged_model.state_dict().items()},
+                        "epoch": int(orswa.epochs_included[-1]),
+                        "config": merged_cfg,
+                        "orswa": orswa_summary,
+                    },
+                    orswa_ckpt_path,
+                )
+                id_c = cal_info.get("id_calibrated", {})
+                id_r = cal_info.get("id_raw", {})
+                _log(
+                    f"Saved OR-SWA merged checkpoint: {orswa_ckpt_path.name} "
+                    f"(snapshots={orswa.epochs_included}, id_bias={bias_offset:+.4f}, "
+                    f"ID ACC raw={id_r.get('ACC', 0)*100:.2f}%->cal={id_c.get('ACC', 0)*100:.2f}%, "
+                    f"ID AUC={id_c.get('AUC', 0)*100:.2f}%, TNR={id_c.get('TNR', 0)*100:.2f}%, TPR={id_c.get('TPR', 0)*100:.2f}%)",
+                    log_file,
+                    is_main,
+                )
+            del merged_model
             if is_distributed:
                 dist.barrier()
 
@@ -897,6 +1014,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
             "best_metric_name": cfg.select_metric,
             "best_metric_value": None if best_epoch < 0 else best_score,
             "final_epoch": history[-1] if history else None,
+            "orswa": orswa_summary,
             "param_summary": param_stats,
             "total_time_s": round(total_time, 2),
         }

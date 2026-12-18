@@ -1958,6 +1958,114 @@ class TestEndToEndSyntheticPipeline(unittest.TestCase):
                 got_logit = reloaded(image=x)["logit"]
             self.assertTrue(torch.allclose(expected_logit, got_logit, atol=1e-6))
 
+    def test_orthogonal_residual_swa_end_to_end(self):
+        """Verify end-to-end single-trajectory OR-SWA + ID bias calibration + zero-overhead reload."""
+        from sica.engine.residual_swa import fit_id_bias_offset
+
+        # 1. Unit check fit_id_bias_offset recovers exact known negative skew
+        rng = np.random.default_rng(7)
+        y_syn = np.array([0] * 100 + [1] * 100)
+        z_syn = np.concatenate([rng.normal(-2.5, 0.5, 100), rng.normal(+1.5, 0.5, 100)])
+        db, info = fit_id_bias_offset(z_syn, y_syn)
+        self.assertGreater(db, 0.2)
+        self.assertLess(db, 0.9)
+        self.assertGreaterEqual(info["id_calibrated"]["BACC"], info["id_raw"]["BACC"])
+
+        # 2. Full 3-epoch synthetic training with Effort + OR-SWA
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            img_dir = tmp_dir / "imgs"
+            img_dir.mkdir()
+            entries = []
+            for idx in range(8):
+                lbl = idx % 2
+                p = img_dir / f"img_{idx}.png"
+                arr = np.full((32, 32, 3), 40 if lbl == 0 else 210, dtype=np.uint8)
+                Image.fromarray(arr).save(p)
+                entries.append(
+                    {
+                        "domain": "IMDL" if idx < 4 else "Doc",
+                        "image": p.name,
+                        "label": lbl,
+                        "mani_type": None if lbl == 0 else "Generative",
+                        "sub_mani_type": None if lbl == 0 else "sub",
+                        "ori_dataset": "syn",
+                        "path": str(p),
+                    }
+                )
+            man = tmp_dir / "syn.json"
+            man.write_text(json.dumps(entries), encoding="utf-8")
+            out_dir = tmp_dir / "swa_run"
+
+            cfg = TrainConfig(
+                model_name="ViT-Tiny-Test",
+                lora_type="effort",
+                effort_r=4,
+                effort_k_main=16,
+                effort_orth_weight=0.05,
+                effort_ksv_weight=0.02,
+                effort_s_floor=0.15,
+                residual_swa=True,
+                residual_swa_start_epoch=1,
+                residual_swa_end_epoch=-1,
+                residual_swa_save_snapshots=True,
+                label_smoothing=0.05,
+                tune_mode="lora",
+                pretrained=False,
+                train_manifest=str(man),
+                val_manifest=str(man),
+                epochs=3,
+                batch_size=4,
+                val_batch_size=4,
+                lr=5e-4,
+                min_lr=5e-5,
+                warmup_epochs=0.5,
+                max_grad_norm=1.0,
+                output_dir=str(out_dir),
+                seed=42,
+                num_workers=0,
+                use_amp=False,
+            )
+            summary = run_training(cfg)
+            self.assertEqual(summary["status"], "completed")
+            self.assertIsNotNone(summary["orswa"])
+            self.assertEqual(summary["orswa"]["num_snapshots"], 2)
+            self.assertEqual(summary["orswa"]["epochs"], [1, 2])
+
+            # Check lightweight per-epoch trainable snapshots
+            for ep in (0, 1, 2):
+                snap = out_dir / "epoch_deltas" / f"epoch_{ep}.pt"
+                self.assertTrue(snap.is_file(), msg=f"Missing snapshot {snap}")
+                payload = torch.load(snap, map_location="cpu", weights_only=False)
+                self.assertEqual(payload["epoch"], ep)
+                self.assertIn("fc.weight", payload["trainable_params"])
+
+            # Check merged zero-overhead OR-SWA checkpoint loads cleanly via evaluate.py loader
+            orswa_ckpt = out_dir / "checkpoint-orswa.pth"
+            self.assertTrue(orswa_ckpt.is_file())
+            audit = verify_checkpoint(orswa_ckpt)
+            self.assertTrue(audit["passed"])
+
+            reloaded = load_model_from_checkpoint(
+                checkpoint_path=str(orswa_ckpt),
+                model_name="",
+                lora_r=None,
+                lora_alpha=None,
+                lora_qkv="",
+                lora_apply_out_proj=None,
+                tune_mode="",
+                clip_weight_path="",
+                clip_cache_dir="",
+                pretrained=False,
+                device=torch.device("cpu"),
+            )
+            self.assertEqual(reloaded.tune_mode, "fft")
+            x = torch.randn(2, 3, 224, 224)
+            with torch.no_grad():
+                out = reloaded(image=x)
+            self.assertTrue(torch.isfinite(out["logit"]).all())
+            self.assertTrue(torch.isfinite(out["pred_label"]).all())
+
 
 if __name__ == "__main__":
     unittest.main()

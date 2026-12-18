@@ -86,6 +86,10 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--effort-s-floor-shallow", type=float, default=None)
     p.add_argument("--effort-orth-weight-shallow", type=float, default=None)
     p.add_argument("--effort-lr-mult", type=float, default=None)
+    p.add_argument("--residual-swa", action="store_true", default=False)
+    p.add_argument("--residual-swa-start-epoch", type=int, default=None)
+    p.add_argument("--residual-swa-end-epoch", type=int, default=None)
+    p.add_argument("--no-residual-swa-snapshots", action="store_true", default=False)
     p.add_argument("--loop-steps", type=int, default=None)
     p.add_argument("--loop-init-gamma", type=float, default=None)
     p.add_argument("--loop-activation", type=str, choices=["gelu", "silu", "relu", "tanh"], default=None)
@@ -203,6 +207,8 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         "effort_s_floor_shallow": args.effort_s_floor_shallow,
         "effort_orth_weight_shallow": args.effort_orth_weight_shallow,
         "effort_lr_mult": args.effort_lr_mult,
+        "residual_swa_start_epoch": args.residual_swa_start_epoch,
+        "residual_swa_end_epoch": args.residual_swa_end_epoch,
         "loop_steps": args.loop_steps,
         "loop_init_gamma": args.loop_init_gamma,
         "loop_activation": args.loop_activation,
@@ -259,6 +265,10 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         merged["fa_shallow_effort"] = True
     if args.fa_deep_tail_svd_init:
         merged["fa_deep_tail_svd_init"] = True
+    if args.residual_swa:
+        merged["residual_swa"] = True
+    if args.no_residual_swa_snapshots:
+        merged["residual_swa_save_snapshots"] = False
     if args.use_patch_mil:
         merged["use_patch_mil"] = True
     if args.use_multilayer_cls:

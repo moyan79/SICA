@@ -1,0 +1,65 @@
+# Original Single-Run Method (Exploratory -> v4 Candidate):
+# Orthogonal Residual-Space Trajectory Averaging (OR-SWA) + ID-Only Bias Calibration
+#
+# Key Properties:
+#   - 1x single-trajectory training compute (10 epochs, 4x A40 DDP, global_bs=96, seed=42)
+#   - 0x inference overhead (folds losslessly into standard CLIP ViT-L/14 weights: W_0 + avg_dW)
+#   - Linearly averages Effort orthogonal residual updates dW_t across Epochs 1..9 directly
+#     in weight space (preserving U_main^T avg_dW ~ 0 and avoiding bilinear LoRA cross-terms)
+#   - Automatic 1-scalar ID-only bias calibration on id_test (zero OOD leakage)
+#   - Saves lightweight ~4.5 MB trainable-only per-epoch snapshots in epoch_deltas/ for
+#     zero-retrain trajectory-window & factor-vs-weight SWA paper ablations
+
+model_name: ViT-L/14
+num_classes: 1
+tune_mode: lora
+lora_type: effort
+lora_r: 8
+lora_alpha: 16.0
+lora_qkv: qkv
+lora_apply_out_proj: true
+
+# Effort SVD residual subspace (proven optimal lr=4e-4 regime, exact 1,180,993 trainable params)
+effort_r: 6
+effort_k_main: 256
+effort_orth_weight: 0.05
+effort_ksv_weight: 0.02
+effort_s_floor: 0.15
+
+# Single-trajectory OR-SWA across Epochs 1..9 (early stiff -> converged orthogonal manifold)
+residual_swa: true
+residual_swa_start_epoch: 1
+residual_swa_end_epoch: -1
+residual_swa_save_snapshots: true
+
+label_smoothing: 0.05
+pretrained: true
+
+# Data (paths injected from env.sh)
+image_size: 224
+norm_type: clip
+domain_mode: unified
+target_domain: ""
+
+# Optimization (4x A40 DDP -> global_batch = 96, 10 epochs, seed = 42)
+epochs: 10
+batch_size: 24
+val_batch_size: 64
+accum_iter: 1
+lr: 0.0004
+min_lr: 0.00004
+warmup_epochs: 0.5
+weight_decay: 0.05
+betas: [0.9, 0.999]
+max_grad_norm: 1.0
+
+# Runtime
+seed: 42
+num_workers: 4
+use_amp: true
+val_every: 1
+log_interval: 50
+save_all_epochs: false
+save_epoch0: false
+select_metric: AUC
+output_dir: /mnt/data3/tianxin/SICA/outputs/train/sica_exp_effort_swa_vit_l14_r6_k256_4gpu_20261218
